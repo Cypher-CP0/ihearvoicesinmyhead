@@ -1,0 +1,5 @@
+{
+  "identifier": "subtitle-preview",
+  "windows": ["preview"],
+  "permissions": ["core:window:allow-close", "core:window:allow-start-dragging"]
+}

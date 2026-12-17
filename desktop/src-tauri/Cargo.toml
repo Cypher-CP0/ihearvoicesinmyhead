@@ -1,0 +1,22 @@
+[package]
+name = "relay"
+version = "0.1.0"
+edition = "2024"
+description = "Two-channel Windows meeting audio check"
+publish = false
+
+[build-dependencies]
+tauri-build = "2.8"
+
+[dependencies]
+cpal = "0.18.2"
+serde = { version = "1", features = ["derive"] }
+tauri = "2.13"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[profile.dev]
+debug = 0
+incremental = false
