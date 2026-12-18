@@ -1,0 +1,33 @@
+{
+  "quickmt/quickmt-en-ja": {
+    "revision": "c09e98b8438a239a8210060114cea19c426c0559",
+    "files": {
+      "config.json": "3f51dcd53a8af7e9ba8972f2264e8514af1efc43",
+      "model.bin": "a2653ed557273846433473e87bc35e482d956dd529be02faafc0ab9597816585",
+      "source_vocabulary.json": "099ad3b0e2d1ee1d75919d5a8e758fe72edbf69a",
+      "src.spm.model": "01dc857df9df5987bec61812d1fbc2e78ad530346c09fe3ffaf27184358ab8fd",
+      "target_vocabulary.json": "25b31af996bd7f9eb38595ee45ac3dea2b550247",
+      "tgt.spm.model": "cbd449d7e92d850f6d36efeafb40cea3a8468f55db0ca751ee4ece0ceb70d19b"
+    }
+  },
+  "quickmt/quickmt-ja-en": {
+    "revision": "e9ae594ff322d95254d730867c6166b25fd2c704",
+    "files": {
+      "config.json": "3f51dcd53a8af7e9ba8972f2264e8514af1efc43",
+      "model.bin": "d11276f68986d951edc1e5b4b634e00f1f9c493eb14519598be975630965eb47",
+      "source_vocabulary.json": "93ae6613ac31b43015020e91cb3b31e850c26506",
+      "src.spm.model": "438e5f7fd498d76b057ca8b6759470b82eb3855b81a67718face917407b31ff5",
+      "target_vocabulary.json": "79dce0038f34c2d9700f485720aecc1065112528",
+      "tgt.spm.model": "d2e58f48c0d030d6b4e6b183ebca7068704ef9cce640f090abfea4ac9ea11da0"
+    }
+  },
+  "Systran/faster-whisper-small": {
+    "revision": "536b0662742c02347bc0e980a01041f333bce120",
+    "files": {
+      "config.json": "e5047537059bd8f182d9ca64c470201585015187",
+      "model.bin": "3e305921506d8872816023e4c273e75d2419fb89b24da97b4fe7bce14170d671",
+      "tokenizer.json": "7818adb6de9fa3064d3ff81226fdd675be1f6344",
+      "vocabulary.txt": "c9074644d9d1205686f16d411564729461324b75"
+    }
+  }
+}

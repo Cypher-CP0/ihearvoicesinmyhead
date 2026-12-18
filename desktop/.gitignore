@@ -1,5 +1,6 @@
 node_modules/
 speech/
+__pycache__/
 dist/
 src-tauri/target/
 src-tauri/gen/

@@ -340,3 +340,31 @@ aside {
 .preview span {
   flex-shrink: 0;
 }
+.preview p {
+  gap: 18px;
+  padding-block: 7px;
+}
+.preview span {
+  width: 65px;
+  font-weight: 600;
+}
+.preview span small {
+  display: block;
+  font-size: 11px;
+  margin-top: 4px;
+  font-weight: 500;
+}
+.preview strong,
+.preview b small {
+  display: block;
+  font-weight: 500;
+}
+.preview b small {
+  font-size: 15px;
+  color: #b4ceca;
+  margin-top: 4px;
+}
+.preview strong {
+  font-size: 20px;
+  line-height: 1.35;
+}

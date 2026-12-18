@@ -1,7 +1,7 @@
 use crate::{
     audio::{self, Meter},
     pcm::{FRAME, RATE},
-    speech::Recognizer,
+    speech::{Engine, Event},
 };
 use serde::Serialize;
 use std::{
@@ -18,6 +18,8 @@ pub struct Status {
     pub phase: &'static str,
     levels: [f32; 2],
     captions: [String; 2],
+    translations: [String; 2],
+    japanese: bool,
     seconds: u32,
     error: Option<String>,
 }
@@ -43,12 +45,8 @@ impl Shared {
         captions: bool,
         japanese: bool,
     ) -> Result<(), String> {
-        let mut decoders = if captions {
-            let local = Recognizer::new(japanese)?;
-            if self.stopped() {
-                return Ok(());
-            }
-            Some([local, Recognizer::new(!japanese)?])
+        let engine = if captions {
+            Engine::start(japanese, || self.stopped())?
         } else {
             None
         };
@@ -61,7 +59,7 @@ impl Shared {
             .map_err(|e| format!("Playback — {e}"))?;
         let local = audio::channel(&input, false, self.meters[0].clone(), true)
             .map_err(|e| format!("Microphone — {e}"))?;
-        if let Some(ref mut decoders) = decoders {
+        if let Some(engine) = engine {
             self.phase("listening");
             let mut last = [Instant::now(); 2];
             let mut last_text = [Instant::now(); 2];
@@ -75,11 +73,28 @@ impl Shared {
                         Err(_) => continue,
                     };
                     last[i] = Instant::now();
-                    if let Some(text) = decoders[i].feed(&frame)? {
-                        self.status.lock().unwrap().captions[i] = text;
-                        last_text[i] = Instant::now();
-                    } else if last_text[i].elapsed() > Duration::from_secs(8) {
-                        self.status.lock().unwrap().captions[i].clear();
+                    engine.submit(i, frame)?;
+                }
+                while let Some(event) = engine.event()? {
+                    if let Event::Caption {
+                        source,
+                        text,
+                        translation,
+                    } = event
+                        && source < 2
+                    {
+                        let mut state = self.status.lock().unwrap();
+                        state.captions[source] = text;
+                        state.translations[source] = translation;
+                        last_text[source] = Instant::now();
+                    }
+                }
+                for (index, time) in last_text.iter_mut().enumerate() {
+                    if time.elapsed() > Duration::from_secs(14) {
+                        let mut state = self.status.lock().unwrap();
+                        state.captions[index].clear();
+                        state.translations[index].clear();
+                        *time = Instant::now();
                     }
                 }
                 thread::sleep(Duration::from_millis(4));
@@ -150,6 +165,8 @@ impl Session {
                 phase: "loading",
                 levels: [-80.0; 2],
                 captions: Default::default(),
+                translations: Default::default(),
+                japanese,
                 seconds: 4,
                 error: None,
             }),

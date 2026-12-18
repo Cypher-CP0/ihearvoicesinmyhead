@@ -52,7 +52,7 @@ pub fn devices() -> Result<Devices, String> {
     })
 }
 
-// Publish only level data to the interface. PCM stays in Rust.
+// The webview receives levels and text. PCM stays in the local audio pipeline.
 #[derive(Default)]
 pub struct Meter {
     peak: AtomicU32,

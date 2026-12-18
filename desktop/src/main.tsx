@@ -45,6 +45,8 @@ const silent: Levels = [-80, -80];
 const languages = ["English", "Japanese"];
 function Captions() {
   const [lines, setLines] = useState(["", ""]);
+  const [translations, setTranslations] = useState(["", ""]);
+  const [japanese, setJapanese] = useState(false);
   const [error, setError] = useState("");
   const [listening, setListening] = useState(false);
   const close = () => window.__TAURI__?.window.getCurrentWindow().close();
@@ -60,11 +62,15 @@ function Captions() {
         const status = await invoke<{
           phase: string;
           captions: string[];
+          translations: string[];
+          japanese: boolean;
         } | null>("read_captions");
         if (closed) return;
         if (!status || status.phase === "finished") return;
         setListening(status.phase === "listening");
         setLines(status.captions);
+        setTranslations(status.translations);
+        setJapanese(status.japanese);
         timer = window.setTimeout(next, 115);
       } catch (e) {
         if (!closed) setError(String(e));
@@ -81,7 +87,9 @@ function Captions() {
     <main className="preview">
       <header data-tauri-drag-region>
         <DotsSixVertical size={20} />
-        {listening ? "Live subtitles" : "Loading speech models…"}
+        {listening
+          ? "Live translation   ·   English ↔ 日本語"
+          : "Loading speech and translation models…"}
         <button onClick={close} aria-label="Stop subtitles">
           <X size={18} />
         </button>
@@ -89,25 +97,31 @@ function Captions() {
       {error ? (
         <p role="alert">{error}</p>
       ) : (
-        lines.map((line, i) => (
-          <p key={i}>
-            <span>{i ? "Other" : "You"}</span>
-            <b
-              aria-live="polite"
-              className={line ? "" : "waiting"}
-              ref={(el) => {
-                if (el) el.scrollTop = el.scrollHeight;
-              }}
-            >
-              {line ||
-                (listening
-                  ? i
-                    ? "Waiting for meeting audio…"
-                    : "Speak into your microphone…"
-                  : "…")}
-            </b>
-          </p>
-        ))
+        lines.map((line, i) => {
+          const ja = i === 0 ? japanese : !japanese;
+          return (
+            <p key={i}>
+              <span>
+                {i ? "Other" : "You"}
+                <small>{ja ? "JA → EN" : "EN → JA"}</small>
+              </span>
+              {line ? (
+                <b aria-live="polite" key={line}>
+                  <strong lang={ja ? "en" : "ja"}>{translations[i]}</strong>
+                  <small lang={ja ? "ja" : "en"}>{line}</small>
+                </b>
+              ) : (
+                <b className="waiting">
+                  {!listening
+                    ? "…"
+                    : i
+                      ? "Waiting for meeting audio…"
+                      : "Speak and pause briefly for the translation."}
+                </b>
+              )}
+            </p>
+          );
+        })
       )}
     </main>
   );
@@ -319,13 +333,13 @@ function App() {
         loading:
           mode === "test"
             ? "Opening your microphone…"
-            : "Loading English and Japanese speech models…",
+            : "Loading English and Japanese speech and translation models…",
         recording:
           "Speak now. Playback begins in " + status.seconds + " seconds.",
         playing:
           "Playing your microphone recording through the selected output…",
         listening:
-          "Listening to both sources. Close the subtitle window to stop.",
+          "Listening to both sources. Pause briefly to see your translation.",
         finished: "Finishing…",
       }[status.phase];
   function swap() {
@@ -429,12 +443,11 @@ function App() {
           ) : (
             <ClosedCaptioning size={21} />
           )}
-          {mode === "captions" ? "Stop subtitles" : "Start live subtitles"}
+          {mode === "captions" ? "Stop subtitles" : "Start live translation"}
         </button>
       </footer>
       <aside>
-        Mic test plays back four seconds. Live subtitles show each speaker’s
-        original words.
+        Each speaker’s translation appears above their original words.
       </aside>
     </main>
   );

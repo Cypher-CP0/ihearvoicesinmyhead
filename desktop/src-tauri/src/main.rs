@@ -36,9 +36,9 @@ async fn start_session(
             "preview",
             WebviewUrl::App("index.html#captions".into()),
         )
-        .title("Relay — Live subtitles")
-        .inner_size(600.0, 210.0)
-        .min_inner_size(400.0, 180.0)
+        .title("Relay — Live translation")
+        .inner_size(690.0, 284.0)
+        .min_inner_size(440.0, 220.0)
         .center()
         .decorations(false)
         .always_on_top(true)

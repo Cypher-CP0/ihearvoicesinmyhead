@@ -1,31 +1,35 @@
-//! Small, thread-confined wrapper around the Vosk 0.3.45 C API.
-use libloading::os::windows::{
-    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, Library,
-};
+//! Windows worker process. Each session owns its child and private, bounded audio pipe.
+use crate::pcm::{FRAME, Frame};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
+use serde::Deserialize;
 use std::{
-    ffi::{CStr, CString, c_char, c_void},
+    io::{BufRead, BufReader, Write},
+    os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 
-type Handle = *mut c_void;
-type ReadText = unsafe extern "C" fn(Handle) -> *const c_char;
-
-struct Api {
-    model: unsafe extern "C" fn(*const c_char) -> Handle,
-    free_model: unsafe extern "C" fn(Handle),
-    new: unsafe extern "C" fn(Handle, f32) -> Handle,
-    free: unsafe extern "C" fn(Handle),
-    accept: unsafe extern "C" fn(Handle, *const i16, i32) -> i32,
-    partial: ReadText,
-    result: ReadText,
-    _library: Library,
+#[derive(Deserialize, Debug)]
+#[serde(tag = "event", rename_all = "lowercase")]
+pub enum Event {
+    Ready,
+    Caption {
+        source: usize,
+        text: String,
+        translation: String,
+    },
+    Error {
+        message: String,
+    },
 }
 
 fn assets() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let folder = exe.with_file_name("speech");
-    if folder.is_dir() {
+    let folder = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name("speech");
+    if folder.join("engine").is_dir() {
         return Ok(folder);
     }
     #[cfg(debug_assertions)]
@@ -41,104 +45,101 @@ fn assets() -> Result<PathBuf, String> {
     Err("Speech files missing. Keep the speech folder beside Relay.exe.".into())
 }
 
-impl Api {
-    fn load(folder: &Path) -> Result<Self, libloading::Error> {
-        // SAFETY: resolve the pinned C exports from the app's full DLL path only.
-        // Keep the library loaded for the lifetime of every function pointer.
-        unsafe {
-            let lib = Library::load_with_flags(
-                folder.join("vosk").join("libvosk.dll"),
-                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
-            )?;
-            let log = lib.get::<unsafe extern "C" fn(i32)>(c"vosk_set_log_level")?;
-            log(-1);
-            Ok(Self {
-                model: *lib.get(c"vosk_model_new")?,
-                free_model: *lib.get(c"vosk_model_free")?,
-                new: *lib.get(c"vosk_recognizer_new")?,
-                free: *lib.get(c"vosk_recognizer_free")?,
-                accept: *lib.get(c"vosk_recognizer_accept_waveform_s")?,
-                partial: *lib.get(c"vosk_recognizer_partial_result")?,
-                result: *lib.get(c"vosk_recognizer_result")?,
-                _library: lib,
-            })
-        }
-    }
+const STOPPED: &str =
+    "The local speech engine stopped. Check the speech installation and restart subtitles.";
+pub struct Engine {
+    process: Child,
+    frames: Sender<(u8, Frame)>,
+    events: Receiver<Event>,
 }
 
-pub struct Recognizer {
-    api: &'static Api,
-    handle: Handle,
-}
-
-impl Recognizer {
-    pub fn new(japanese: bool) -> Result<Self, String> {
-        Self::from_folder(&assets()?, japanese)
+impl Engine {
+    pub fn start(japanese: bool, stopped: impl Fn() -> bool) -> Result<Option<Self>, String> {
+        Self::launch(&assets()?, japanese, stopped)
     }
-
-    fn from_folder(folder: &Path, japanese: bool) -> Result<Self, String> {
-        static API: OnceLock<Result<Api, String>> = OnceLock::new();
-        let api = API
-            .get_or_init(|| {
-                Api::load(folder).map_err(|e| {
-                    format!(
-                        "Cannot load the speech engine. Check the speech folder and restart. {e:?}"
-                    )
-                })
-            })
-            .as_ref()
-            .map_err(Clone::clone)?;
-        let name = if japanese {
-            "vosk-model-small-ja-0.22"
-        } else {
-            "vosk-model-small-en-us-0.15"
+    fn launch(
+        folder: &Path,
+        japanese: bool,
+        stopped: impl Fn() -> bool,
+    ) -> Result<Option<Self>, String> {
+        let mut process = Command::new(folder.join(r"engine\Scripts\python.exe"))
+            .args(["-I", "-B", "-u", "-c", include_str!("../../engine.py")])
+            .arg(folder)
+            .arg(if japanese { "ja" } else { "en" })
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW
+            .spawn()
+            .map_err(|e| {
+                format!("Cannot open the local speech engine. Run setup_speech.py. {e}")
+            })?;
+        let mut input = process.stdin.take().unwrap();
+        let output = process.stdout.take().unwrap();
+        let (frames, audio) = bounded::<(u8, Frame)>(24);
+        let (tx, events) = bounded(32);
+        let engine = Self {
+            process,
+            frames,
+            events,
         };
-        let path = CString::new(folder.join(name).to_string_lossy().as_bytes())
-            .map_err(|e| e.to_string())?;
-        // SAFETY: Vosk takes its own model reference on successful recognizer creation.
-        unsafe {
-            let model = (api.model)(path.as_ptr());
-            if model.is_null() {
-                return Err(format!("Cannot load {name}. Check the speech folder."));
+        thread::spawn(move || {
+            let mut bytes = [0u8; 1 + FRAME * 2];
+            while let Ok((tag, frame)) = audio.recv() {
+                bytes[0] = tag;
+                for (out, sample) in bytes[1..].chunks_exact_mut(2).zip(frame) {
+                    out.copy_from_slice(&sample.to_le_bytes());
+                }
+                if input.write_all(&bytes).is_err() {
+                    break;
+                }
             }
-            let handle = (api.new)(model, 16000.0);
-            (api.free_model)(model);
-            if handle.is_null() {
-                return Err("Could not start speech recognition.".into());
+        });
+        thread::spawn(move || {
+            for line in BufReader::new(output).lines().map_while(Result::ok) {
+                let Ok(event) = serde_json::from_str::<Event>(&line) else {
+                    break;
+                };
+                if tx.send(event).is_err() {
+                    break;
+                }
             }
-            Ok(Self { api, handle })
+        });
+        let start = Instant::now();
+        while !stopped() {
+            if let Some(event) = engine.event()? {
+                return match event {
+                    Event::Ready => Ok(Some(engine)),
+                    _ => Err("Unexpected response from the speech engine.".into()),
+                };
+            }
+            if start.elapsed() > Duration::from_secs(180) {
+                return Err("Speech model loading timed out.".into());
+            }
+            thread::sleep(Duration::from_millis(25));
         }
+        Ok(None)
     }
-
-    pub fn feed(&mut self, pcm: &[i16]) -> Result<Option<String>, String> {
-        // SAFETY: the slice is valid for this call and we parse the borrowed JSON
-        // before another recognizer call can invalidate it.
-        unsafe {
-            let done = (self.api.accept)(self.handle, pcm.as_ptr(), pcm.len() as i32);
-            let (read, key) = match done {
-                0 => (self.api.partial, "partial"),
-                1 => (self.api.result, "text"),
-                _ => return Err("Speech processing stopped. Restart live subtitles.".into()),
-            };
-            let text = read(self.handle);
-            if text.is_null() {
-                return Err("The speech engine returned no result.".into());
-            }
-            let json: serde_json::Value = serde_json::from_slice(CStr::from_ptr(text).to_bytes())
-                .map_err(|e| e.to_string())?;
-            Ok(json[key]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from))
+    pub fn submit(&self, source: usize, frame: Frame) -> Result<(), String> {
+        self.frames
+            .try_send((source as u8, frame))
+            .map_err(|_| "Audio stream blocked. Restart live subtitles.".into())
+    }
+    pub fn event(&self) -> Result<Option<Event>, String> {
+        match self.events.try_recv() {
+            Ok(Event::Error { message }) => Err(message),
+            Ok(event) => Ok(Some(event)),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(STOPPED.into()),
         }
     }
 }
 
-impl Drop for Recognizer {
+impl Drop for Engine {
     fn drop(&mut self) {
-        // SAFETY: this is the unique owner of the non-null recognizer.
-        unsafe { (self.api.free)(self.handle) }
+        // Also interrupts a slow inference or startup so Stop never waits for a phrase.
+        let _ = self.process.kill();
+        let _ = self.process.wait();
     }
 }
 
@@ -146,27 +147,48 @@ impl Drop for Recognizer {
 mod tests {
     use super::*;
     #[test]
-    #[ignore = "requires installed models and RELAY_TEST_PCM with 16 kHz mono English PCM"]
-    fn recognize_speech() {
+    #[ignore = "requires installed models and an English 16 kHz PCM speech clip"]
+    fn translate_speech() {
         let root = std::env::var_os("RELAY_TEST_MODELS")
             .map(PathBuf::from)
             .unwrap_or_else(|| assets().unwrap());
-        let mut english = Recognizer::from_folder(&root, false).unwrap();
-        let mut japanese = Recognizer::from_folder(&root, true).unwrap();
-        let bytes = std::fs::read(std::env::var("RELAY_TEST_PCM").unwrap()).unwrap();
-        let mut pcm: Vec<i16> = bytes
-            .chunks_exact(2)
-            .map(|s| i16::from_le_bytes([s[0], s[1]]))
-            .collect();
-        pcm.extend([0; 16000]);
-        let mut words = std::collections::HashSet::new();
-        for frame in pcm.chunks(1600) {
-            if let Some(s) = english.feed(frame).unwrap() {
-                words.insert(s);
-            }
-            assert!(japanese.feed(&[0; 1600]).unwrap().is_none());
+        let engine = Engine::launch(&root, false, || false).unwrap().unwrap();
+        let raw = std::fs::read(std::env::var("RELAY_TEST_PCM").unwrap()).unwrap();
+        let mut samples = vec![0; 8000];
+        samples.extend(
+            raw.chunks_exact(2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]])),
+        );
+        samples.extend([0; 16000]);
+        for block in samples.chunks_exact(FRAME) {
+            engine.submit(0, block.try_into().unwrap()).unwrap();
+            engine.submit(1, [0; FRAME]).unwrap();
+            thread::sleep(Duration::from_millis(40));
         }
-        assert!(words.len() >= 2, "Expected changing speech results");
-        println!("{} distinct caption updates", words.len());
+        let start = Instant::now();
+        let mut results = vec![];
+        while start.elapsed() < Duration::from_secs(20) {
+            if let Some(Event::Caption {
+                source,
+                text,
+                translation,
+            }) = engine.event().unwrap()
+            {
+                assert_eq!(source, 0);
+                assert!(!text.is_empty());
+                assert!(
+                    translation
+                        .chars()
+                        .any(|c| matches!(c,'ぁ'..='ヿ'|'一'..='鿿'))
+                );
+                results.push((text, translation));
+            }
+            if !results.is_empty() && start.elapsed() > Duration::from_secs(2) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        assert!(!results.is_empty(), "No translations returned");
+        println!("Received {} bilingual captions", results.len());
     }
 }
