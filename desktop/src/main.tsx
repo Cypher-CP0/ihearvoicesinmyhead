@@ -1,19 +1,17 @@
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import {
-  ArrowsLeftRight,
-  ArrowClockwise,
-  CaretDown,
-  ClosedCaptioning,
-  DotsSixVertical,
-  Headphones,
-  Microphone,
-  ShieldCheck,
-  SpeakerHigh,
-  Square,
-  Waveform,
-  X,
-} from "@phosphor-icons/react";
+import { ArrowsLeftRightIcon as ArrowsLeftRight } from "@phosphor-icons/react/dist/csr/ArrowsLeftRight";
+import { ArrowClockwiseIcon as ArrowClockwise } from "@phosphor-icons/react/dist/csr/ArrowClockwise";
+import { CaretDownIcon as CaretDown } from "@phosphor-icons/react/dist/csr/CaretDown";
+import { ClosedCaptioningIcon as ClosedCaptioning } from "@phosphor-icons/react/dist/csr/ClosedCaptioning";
+import { DotsSixVerticalIcon as DotsSixVertical } from "@phosphor-icons/react/dist/csr/DotsSixVertical";
+import { HeadphonesIcon as Headphones } from "@phosphor-icons/react/dist/csr/Headphones";
+import { MicrophoneIcon as Microphone } from "@phosphor-icons/react/dist/csr/Microphone";
+import { ShieldCheckIcon as ShieldCheck } from "@phosphor-icons/react/dist/csr/ShieldCheck";
+import { SpeakerHighIcon as SpeakerHigh } from "@phosphor-icons/react/dist/csr/SpeakerHigh";
+import { SquareIcon as Square } from "@phosphor-icons/react/dist/csr/Square";
+import { WaveformIcon as Waveform } from "@phosphor-icons/react/dist/csr/Waveform";
+import { XIcon as X } from "@phosphor-icons/react/dist/csr/X";
 import "./style.css";
 
 type Device = { id: string; name: string; default: boolean };
@@ -45,32 +43,72 @@ function invoke<T>(
 
 const silent: Levels = [-80, -80];
 const languages = ["English", "Japanese"];
-function CaptionPreview({ japanese }: { japanese: boolean }) {
-  const text = japanese
-    ? ["こんにちは。声が聞こえますか？", "Yes, I can hear you clearly."]
-    : ["Hi, can you hear me?", "はい、よく聞こえます。"];
+function Captions() {
+  const [lines, setLines] = useState(["", ""]);
+  const [error, setError] = useState("");
+  const [listening, setListening] = useState(false);
   const close = () => window.__TAURI__?.window.getCurrentWindow().close();
   useEffect(() => {
+    let closed = false;
+    let timer: number;
     const escape = (e: KeyboardEvent) => {
       if (e.key === "Escape") void close();
     };
     window.addEventListener("keydown", escape);
-    return () => window.removeEventListener("keydown", escape);
+    async function next() {
+      try {
+        const status = await invoke<{
+          phase: string;
+          captions: string[];
+        } | null>("read_captions");
+        if (closed) return;
+        if (!status || status.phase === "finished") return;
+        setListening(status.phase === "listening");
+        setLines(status.captions);
+        timer = window.setTimeout(next, 115);
+      } catch (e) {
+        if (!closed) setError(String(e));
+      }
+    }
+    void next();
+    return () => {
+      closed = true;
+      clearTimeout(timer);
+      window.removeEventListener("keydown", escape);
+    };
   }, []);
   return (
     <main className="preview">
       <header data-tauri-drag-region>
-        <DotsSixVertical size={20} /> Sample subtitles
-        <button onClick={close} aria-label="Close preview">
+        <DotsSixVertical size={20} />
+        {listening ? "Live subtitles" : "Loading speech models…"}
+        <button onClick={close} aria-label="Stop subtitles">
           <X size={18} />
         </button>
       </header>
-      {text.map((phrase, i) => (
-        <p key={phrase}>
-          <span>{i ? "Other" : "You"}</span>
-          <b lang={(i === 0) === japanese ? "ja" : "en"}>{phrase}</b>
-        </p>
-      ))}
+      {error ? (
+        <p role="alert">{error}</p>
+      ) : (
+        lines.map((line, i) => (
+          <p key={i}>
+            <span>{i ? "Other" : "You"}</span>
+            <b
+              aria-live="polite"
+              className={line ? "" : "waiting"}
+              ref={(el) => {
+                if (el) el.scrollTop = el.scrollHeight;
+              }}
+            >
+              {line ||
+                (listening
+                  ? i
+                    ? "Waiting for meeting audio…"
+                    : "Speak into your microphone…"
+                  : "…")}
+            </b>
+          </p>
+        ))
+      )}
     </main>
   );
 }
@@ -155,6 +193,14 @@ function DeviceRow({
   );
 }
 
+type Mode = "test" | "captions";
+type Status = {
+  phase: "loading" | "recording" | "playing" | "listening" | "finished";
+  levels: Levels;
+  seconds: number;
+};
+const starting: Status = { phase: "loading", levels: silent, seconds: 4 };
+
 function App() {
   const [devices, setDevices] = useState<Devices>({
     microphones: [],
@@ -165,20 +211,20 @@ function App() {
   const [japanese, setJapanese] = useState(
     localStorage.getItem("speak") === "ja",
   );
-  const [state, setState] = useState<
-    "loading" | "idle" | "starting" | "live" | "stopping"
-  >("loading");
-  const [levels, setLevels] = useState<Levels>(silent);
+  const [mode, setMode] = useState<Mode | null>(null);
+  const [busy, setBusy] = useState(true);
+  const [status, setStatus] = useState<Status>(starting);
   const [error, setError] = useState("");
-  const [previewError, setPreviewError] = useState("");
-  const live = state === "live";
-  const locked = state !== "idle";
+  const [message, setMessage] = useState("");
+  const live = !!mode;
+  const locked = live || busy;
 
   async function refresh() {
-    setState("loading");
+    setBusy(true);
     setError("");
+    setMessage("");
     try {
-      await invoke("stop_check");
+      await invoke("stop_session");
       const found = await invoke<Devices>("list_devices");
       const choose = (list: Device[], existing: string) =>
         (
@@ -189,33 +235,52 @@ function App() {
       setDevices(found);
       setMic(choose(found.microphones, mic));
       setOutput(choose(found.outputs, output));
-      if (!found.microphones.length || !found.outputs.length) {
+      if (!found.microphones.length || !found.outputs.length)
         setError("Connect a microphone and a playback device, then refresh.");
-      }
     } catch (e) {
       setError(String(e));
     } finally {
-      setState("idle");
+      setBusy(false);
     }
   }
   useEffect(() => {
     void refresh();
   }, []);
+
+  async function stop() {
+    setBusy(true);
+    setMode(null);
+    setStatus(starting);
+    try {
+      await invoke("stop_session");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
   useEffect(() => {
-    if (!live) return;
+    if (!mode) return;
     let closed = false;
     let timer: number;
     async function poll() {
       try {
-        const next = await invoke<Levels>("read_levels");
+        const next = await invoke<Status | null>("read_status");
         if (closed) return;
-        setLevels(next);
-        timer = window.setTimeout(poll, 70);
+        if (!next || next.phase === "finished") {
+          if (next && mode === "test")
+            setMessage(
+              "Playback finished. If you heard nothing, check your output device and volume.",
+            );
+          await stop();
+          return;
+        }
+        setStatus(next);
+        timer = window.setTimeout(poll, 80);
       } catch (e) {
         if (closed) return;
-        setLevels(silent);
         setError(String(e));
-        setState("idle");
+        await stop();
       }
     }
     void poll();
@@ -223,21 +288,46 @@ function App() {
       closed = true;
       clearTimeout(timer);
     };
-  }, [live]);
+  }, [mode]);
 
-  async function toggle() {
+  async function start(target: Mode) {
+    setBusy(true);
     setError("");
-    setState(live ? "stopping" : "starting");
+    setMessage("");
+    setStatus(starting);
     try {
-      if (live) await invoke("stop_check");
-      else await invoke("start_check", { mic, output });
-      setLevels(silent);
-      setState(live ? "idle" : "live");
+      await invoke("start_session", {
+        mic,
+        output,
+        japanese,
+        captions: target === "captions",
+      });
+      setMode(target);
     } catch (e) {
-      setState(live ? "live" : "idle");
       setError(String(e));
+    } finally {
+      setBusy(false);
     }
   }
+
+  const levels = status.levels;
+  const ready = !!mic && !!output && !busy;
+  const hint = !mode
+    ? message ||
+      "Use headphones. Meeting playback includes every app on the selected device."
+    : {
+        loading:
+          mode === "test"
+            ? "Opening your microphone…"
+            : "Loading English and Japanese speech models…",
+        recording:
+          "Speak now. Playback begins in " + status.seconds + " seconds.",
+        playing:
+          "Playing your microphone recording through the selected output…",
+        listening:
+          "Listening to both sources. Close the subtitle window to stop.",
+        finished: "Finishing…",
+      }[status.phase];
   function swap() {
     localStorage.setItem("speak", japanese ? "en" : "ja");
     setJapanese(!japanese);
@@ -260,6 +350,7 @@ function App() {
             {label}
             <div className="select">
               <select
+                disabled={locked}
                 aria-label={label}
                 value={languages[japanese ? 1 - i : i]}
                 onChange={swap}
@@ -276,6 +367,7 @@ function App() {
           className="swap"
           title="Swap languages"
           aria-label="Swap languages"
+          disabled={locked}
           onClick={swap}
         >
           <ArrowsLeftRight size={20} />
@@ -309,56 +401,44 @@ function App() {
       {error ? (
         <p role="alert">{error}</p>
       ) : (
-        <p className="hint">
+        <p className="hint" role="status">
           <Headphones size={18} />
-          {live
-            ? "Speak, then play a sound. Each source should move its own meter."
-            : "Use headphones. Playback includes all apps on the selected device."}
+          {hint}
         </p>
       )}
       <footer>
         <button
           className="secondary"
-          onClick={async () => {
-            setPreviewError("");
-            try {
-              await invoke("preview", { japanese });
-            } catch (e) {
-              setPreviewError(String(e));
-            }
-          }}
+          disabled={!ready || mode === "captions"}
+          onClick={() => (mode === "test" ? stop() : start("test"))}
         >
-          <ClosedCaptioning size={21} />
-          Preview subtitles
+          {mode === "test" ? (
+            <Square weight="fill" size={15} />
+          ) : (
+            <Waveform size={21} />
+          )}
+          {mode === "test" ? "Stop test" : "Test mic & replay"}
         </button>
         <button
           className="primary"
-          disabled={!live && (locked || !mic || !output)}
-          onClick={toggle}
+          disabled={!ready || mode === "test"}
+          onClick={() => (mode === "captions" ? stop() : start("captions"))}
         >
-          {live ? <Square weight="fill" size={15} /> : <Waveform size={21} />}
-          {
-            {
-              loading: "Finding devices…",
-              idle: "Start audio check",
-              starting: "Starting…",
-              live: "Stop audio check",
-              stopping: "Stopping…",
-            }[state]
-          }
+          {mode === "captions" ? (
+            <Square weight="fill" size={15} />
+          ) : (
+            <ClosedCaptioning size={21} />
+          )}
+          {mode === "captions" ? "Stop subtitles" : "Start live subtitles"}
         </button>
       </footer>
-      {previewError && <p role="alert">{previewError}</p>}
       <aside>
-        Subtitles use sample text. The audio check measures levels only.
+        Mic test plays back four seconds. Live subtitles show each speaker’s
+        original words.
       </aside>
     </main>
   );
 }
 createRoot(document.getElementById("root")!).render(
-  location.hash ? (
-    <CaptionPreview japanese={location.hash === "#ja"} />
-  ) : (
-    <App />
-  ),
+  location.hash === "#captions" ? <Captions /> : <App />,
 );

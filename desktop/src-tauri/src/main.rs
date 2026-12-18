@@ -1,10 +1,13 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 mod audio;
+mod pcm;
+mod session;
+mod speech;
 
 use std::sync::Mutex;
 use tauri::{Manager, State, WebviewUrl, WebviewWindowBuilder};
 
-type Active = Mutex<Option<audio::Check>>;
+type Active = Mutex<Option<session::Session>>;
 
 #[tauri::command]
 async fn list_devices() -> Result<audio::Devices, String> {
@@ -12,56 +15,60 @@ async fn list_devices() -> Result<audio::Devices, String> {
 }
 
 #[tauri::command]
-async fn start_check(active: State<'_, Active>, mic: String, output: String) -> Result<(), String> {
-    let mut slot = active
-        .lock()
-        .map_err(|_| "Restart the app to reset audio.")?;
-    if slot.is_some() {
-        return Err("An audio check is already running.".into());
+async fn start_session(
+    app: tauri::AppHandle,
+    active: State<'_, Active>,
+    mic: String,
+    output: String,
+    captions: bool,
+    japanese: bool,
+) -> Result<(), String> {
+    {
+        let mut slot = active.lock().map_err(|_| "Restart Relay to reset audio.")?;
+        if slot.is_some() {
+            return Err("Audio is already running.".into());
+        }
+        *slot = Some(session::Session::start(mic, output, captions, japanese)?);
     }
-    *slot = Some(audio::Check::start(&mic, &output)?);
-    Ok(())
-}
-
-#[tauri::command]
-async fn read_levels(active: State<'_, Active>) -> Result<[f32; 2], String> {
-    let mut slot = active
-        .lock()
-        .map_err(|_| "Restart the app to reset audio.")?;
-    let result = slot.as_ref().ok_or("Audio check ended.")?.levels();
-    if result.is_err() {
-        *slot = None;
-    }
-    result
-}
-
-#[tauri::command]
-async fn stop_check(active: State<'_, Active>) -> Result<(), String> {
-    *active
-        .lock()
-        .map_err(|_| "Restart the app to reset audio.")? = None;
-    Ok(())
-}
-
-#[tauri::command]
-async fn preview(app: tauri::AppHandle, japanese: bool) -> Result<(), String> {
-    if let Some(previous) = app.get_webview_window("preview") {
-        previous.destroy().map_err(|e| e.to_string())?;
-    }
-    let path = if japanese {
-        "index.html#ja"
-    } else {
-        "index.html#en"
-    };
-    WebviewWindowBuilder::new(&app, "preview", WebviewUrl::App(path.into()))
-        .title("Relay — Sample subtitles")
-        .inner_size(540.0, 160.0)
+    if captions {
+        let result = WebviewWindowBuilder::new(
+            &app,
+            "preview",
+            WebviewUrl::App("index.html#captions".into()),
+        )
+        .title("Relay — Live subtitles")
+        .inner_size(600.0, 210.0)
+        .min_inner_size(400.0, 180.0)
         .center()
         .decorations(false)
-        .resizable(false)
         .always_on_top(true)
-        .build()
-        .map_err(|e| e.to_string())?;
+        .build();
+        if let Err(e) = result {
+            *active.lock().map_err(|_| "Restart Relay to reset audio.")? = None;
+            return Err(e.to_string());
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn read_status(active: State<'_, Active>) -> Result<Option<session::Status>, String> {
+    let slot = active.lock().map_err(|_| "Restart Relay to reset audio.")?;
+    slot.as_ref().map(|session| session.snapshot()).transpose()
+}
+
+#[tauri::command]
+async fn read_captions(active: State<'_, Active>) -> Result<Option<session::Status>, String> {
+    let slot = active.lock().map_err(|_| "Restart Relay to reset audio.")?;
+    slot.as_ref().map(|session| session.captions()).transpose()
+}
+
+#[tauri::command]
+async fn stop_session(app: tauri::AppHandle, active: State<'_, Active>) -> Result<(), String> {
+    *active.lock().map_err(|_| "Restart Relay to reset audio.")? = None;
+    if let Some(window) = app.get_webview_window("preview") {
+        window.destroy().map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -69,21 +76,23 @@ fn main() {
     tauri::Builder::default()
         .manage(Active::default())
         .on_window_event(|window, event| {
-            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
                 if let Ok(mut slot) = window.state::<Active>().lock() {
                     *slot = None;
                 }
-                if let Some(preview) = window.get_webview_window("preview") {
+                if window.label() == "main"
+                    && let Some(preview) = window.get_webview_window("preview")
+                {
                     let _ = preview.close();
                 }
             }
         })
         .invoke_handler(tauri::generate_handler![
             list_devices,
-            start_check,
-            read_levels,
-            stop_check,
-            preview
+            start_session,
+            read_status,
+            read_captions,
+            stop_session
         ])
         .run(tauri::generate_context!())
         .expect("Unable to launch Relay");

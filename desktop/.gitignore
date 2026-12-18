@@ -1,4 +1,5 @@
 node_modules/
+speech/
 dist/
 src-tauri/target/
 src-tauri/gen/

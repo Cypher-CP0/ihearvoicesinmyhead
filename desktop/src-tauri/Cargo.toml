@@ -1,8 +1,8 @@
 [package]
 name = "relay"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "Two-channel Windows meeting audio check"
+description = "Offline live captions for Windows meetings"
 publish = false
 
 [build-dependencies]
@@ -10,6 +10,9 @@ tauri-build = "2.8"
 
 [dependencies]
 cpal = "0.18.2"
+crossbeam-channel = "0.5"
+libloading = "0.9"
+serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 tauri = "2.13"
 

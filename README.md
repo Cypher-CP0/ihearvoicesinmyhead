@@ -1,59 +1,54 @@
 # Relay
 
-A Windows companion for English and Japanese meetings. This first build checks the two audio sources we need for two-way subtitles and lets you position a sample caption window over another app.
+Offline English and Japanese subtitles for Windows x64. The desktop app transcribes the microphone and playback device independently. Captions show the original spoken language. Translation and synthesized speech are still to come.
 
-## What works
+## Try it
 
-- Pick a microphone and a playback device. Refresh the list after changing headsets.
-- Check independent peak levels for your voice and everything playing on the selected output device. The Rust client uses CPAL's Windows WASAPI backend in shared mode.
-- Swap English and Japanese to change the direction of the sample translations. Drag the sample window by its header and press Escape to close it.
+1. Keep the `speech` folder beside `Relay.exe`. Open Relay and select the microphone and headphones your meeting uses.
+2. Select **Test mic & replay**. Speak during the four-second countdown. Relay releases the microphone, plays your voice once through the selected output, then discards the clip. You can stop the test early.
+3. Set **I speak** to your microphone language. The other language is assigned to meeting playback.
+4. Select **Start live subtitles**. Wait until the overlay shows **Live subtitles** and speak. The two rows update independently. Drag the header to reposition the window. Press Escape in the overlay, close it, or click **Stop subtitles** to end capture.
 
-**This build has no live transcription or translation.** The preview uses two fixed lines. The audio check runs locally and discards samples after measuring their peaks. No AWS account is needed.
+The subtitle session does not play your microphone back. Both sources are processed locally. No transcripts or recordings are saved. Windows loopback includes every app playing through the selected output. Use headphones to avoid picking up the other speaker twice. Muting a meeting app does not mute Relay's separate microphone input.
 
-## Run on Windows
+If the mic test is silent, check Windows microphone access, hardware mute, output device and the volume mixer. Refresh the device list after changing headsets. If the other row stays empty, confirm the meeting uses the selected output and the other speaker is speaking the assigned language.
 
-Install a stable Rust MSVC toolchain, Visual Studio C++ Build Tools with a Windows SDK, WebView2 Runtime and Node.js 24 with npm. From the repository root, run the following in PowerShell.
+## Build from source
+
+Use Windows x64 with the Rust MSVC toolchain, Visual Studio C++ Build Tools, Windows SDK, WebView2 Runtime, Node.js 24 with npm, and Python 3.10 or newer for the one-time speech setup.
 
 ```powershell
 cd desktop
+python setup_speech.py
 npm ci
 npm run desktop
 ```
 
-The desktop command builds the interface and starts the native app. A browser alone cannot access the native audio commands. For a standalone optimized executable, run the following from `desktop`.
+Setup verifies SHA-256 checksums before extracting the Windows runtime from [Vosk 0.3.45](https://pypi.org/project/vosk/0.3.45/) and the [small English US 0.15 and Japanese 0.22 models](https://alphacephei.com/vosk/models). The downloads total about 105 MB. Local development builds also look in `desktop/speech`. These assets are excluded from Git.
+
+For an optimized build, run these commands from `desktop` and copy the entire `speech` folder alongside the resulting `src-tauri/target/release/relay.exe`.
 
 ```powershell
 npm run build
 cargo build --locked --release --manifest-path src-tauri/Cargo.toml
 ```
 
-The executable is `desktop/src-tauri/target/release/relay.exe` with the default Cargo target directory.
+## Verify
 
-## Check a meeting
-
-1. Use headphones. Select the same Windows output that your meeting app uses. All sound on this output contributes to the meter, including notifications.
-2. Choose **Start audio check**. Speak while the other participant is quiet, then listen while they speak. Confirm the expected meter moves each time.
-3. Choose **Preview subtitles** to check placement. Swap languages and reopen the preview to see the opposite direction.
-4. Choose **Stop audio check** to release both devices. If a device is unplugged, refresh the list and choose a new one.
-
-Muting a meeting app does not mute the separate microphone check. Stop the check in Relay or close the main window.
-
-## Test
-
-From `desktop`, build the frontend before compiling the Rust tests because Tauri embeds the frontend assets.
+Build the frontend before running Rust tests because Tauri embeds those assets.
 
 ```powershell
 npm run build
 cargo test --locked --manifest-path src-tauri/Cargo.toml
 ```
 
-Two optional tests require a Windows audio session. The first only lists device counts. The second opens the default microphone and playback streams twice for half a second to check start, stop and restart.
+Optional tests use `cargo test --manifest-path src-tauri/Cargo.toml TEST_NAME -- --ignored --nocapture`.
 
-```powershell
-cargo test --manifest-path src-tauri/Cargo.toml enumerate_endpoints -- --ignored --nocapture
-cargo test --manifest-path src-tauri/Cargo.toml check_hardware -- --ignored
-```
+- `enumerate_endpoints` lists device counts.
+- `playback_device` opens the default output with silence.
+- `check_hardware` opens the microphone and playback streams twice for half a second.
+- `recognize_speech` needs an English speech clip in `RELAY_TEST_PCM` (path to raw 16 kHz mono signed 16-bit little-endian PCM). It checks that the English stream produces multiple updates while the Japanese stream receives silence. Set `RELAY_TEST_MODELS` to use an alternate speech directory.
 
-## Next milestone
+## Audio path
 
-Stream each source separately to speech recognition, translate stable phrases, and replace sample subtitles with speaker-labeled captions. The Android client and translated voice playback are future work.
+Rust captures shared-mode WASAPI input and loopback using CPAL. Each callback mixes to mono and converts to 16 kHz PCM. A bounded queue carries 100 ms frames to the speech worker. Two Vosk recognizers keep microphone and playback hypotheses separate. The overlay reads updated text, and the setup window reads levels. No audio samples cross into the webview.

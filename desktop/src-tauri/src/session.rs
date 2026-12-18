@@ -1,0 +1,209 @@
+use crate::{
+    audio::{self, Meter},
+    pcm::{FRAME, RATE},
+    speech::Recognizer,
+};
+use serde::Serialize;
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Serialize)]
+pub struct Status {
+    pub phase: &'static str,
+    levels: [f32; 2],
+    captions: [String; 2],
+    seconds: u32,
+    error: Option<String>,
+}
+
+struct Shared {
+    stop: AtomicBool,
+    meters: [Arc<Meter>; 2],
+    status: Mutex<Status>,
+}
+
+impl Shared {
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+    fn phase(&self, name: &'static str) {
+        self.status.lock().unwrap().phase = name;
+    }
+
+    fn run(
+        &self,
+        mic: String,
+        output: String,
+        captions: bool,
+        japanese: bool,
+    ) -> Result<(), String> {
+        let mut decoders = if captions {
+            let local = Recognizer::new(japanese)?;
+            if self.stopped() {
+                return Ok(());
+            }
+            Some([local, Recognizer::new(!japanese)?])
+        } else {
+            None
+        };
+        if self.stopped() {
+            return Ok(());
+        }
+        let input = audio::device(&mic, false)?;
+        let output = audio::device(&output, true)?;
+        let other = audio::channel(&output, true, self.meters[1].clone(), captions)
+            .map_err(|e| format!("Playback — {e}"))?;
+        let local = audio::channel(&input, false, self.meters[0].clone(), true)
+            .map_err(|e| format!("Microphone — {e}"))?;
+        if let Some(ref mut decoders) = decoders {
+            self.phase("listening");
+            let mut last = [Instant::now(); 2];
+            let mut last_text = [Instant::now(); 2];
+            while !self.stopped() {
+                for (i, channel) in [&local, &other].iter().enumerate() {
+                    let frame = match channel.frames.try_recv() {
+                        Ok(frame) => frame,
+                        // WASAPI may stop delivering buffers when a meeting goes quiet.
+                        // Provide silence for endpoint detection during that gap.
+                        Err(_) if last[i].elapsed() >= Duration::from_millis(130) => [0; FRAME],
+                        Err(_) => continue,
+                    };
+                    last[i] = Instant::now();
+                    if let Some(text) = decoders[i].feed(&frame)? {
+                        self.status.lock().unwrap().captions[i] = text;
+                        last_text[i] = Instant::now();
+                    } else if last_text[i].elapsed() > Duration::from_secs(8) {
+                        self.status.lock().unwrap().captions[i].clear();
+                    }
+                }
+                thread::sleep(Duration::from_millis(4));
+            }
+            return Ok(());
+        }
+
+        let mut samples = Vec::with_capacity(4 * RATE as usize);
+        self.phase("recording");
+        let start = Instant::now();
+        while samples.len() < 4 * RATE as usize {
+            if self.stopped() {
+                return Ok(());
+            }
+            if start.elapsed() > Duration::from_secs(7) {
+                return Err("No microphone data. Check Windows microphone permissions.".into());
+            }
+            if let Ok(frame) = local.frames.recv_timeout(Duration::from_millis(40)) {
+                samples.extend_from_slice(&frame);
+                self.status.lock().unwrap().seconds = 4 - (samples.len() as u32 / RATE);
+            }
+        }
+        drop(local);
+        if self.stopped() {
+            return Ok(());
+        }
+        let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        if peak < 32 {
+            return Err("The microphone was silent. Check mute and try again.".into());
+        }
+        // Limit gain on quiet inputs and leave headroom for headphones.
+        let gain = (19000.0 / peak as f32).min(5.0);
+        for s in &mut samples {
+            *s = (*s as f32 * gain) as i16;
+        }
+        let (_stream, done) = audio::play(&output, samples, self.meters[1].clone())
+            .map_err(|e| format!("Could not play the microphone test. {e}"))?;
+        self.phase("playing");
+        let start = Instant::now();
+        while !self.stopped() {
+            if done.recv_timeout(Duration::from_millis(40)).is_ok() {
+                break;
+            }
+            if start.elapsed() > Duration::from_secs(7) {
+                return Err("Playback stalled. Try another output device.".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct Session {
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Session {
+    pub fn start(
+        mic: String,
+        output: String,
+        captions: bool,
+        japanese: bool,
+    ) -> Result<Self, String> {
+        let shared = Arc::new(Shared {
+            stop: AtomicBool::new(false),
+            meters: Default::default(),
+            status: Mutex::new(Status {
+                phase: "loading",
+                levels: [-80.0; 2],
+                captions: Default::default(),
+                seconds: 4,
+                error: None,
+            }),
+        });
+        let worker = shared.clone();
+        let task = thread::Builder::new()
+            .name("audio-session".into())
+            .spawn(move || {
+                let result = worker.run(mic, output, captions, japanese);
+                let mut status = worker.status.lock().unwrap();
+                status.error = result.err();
+                status.phase = "finished";
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            shared,
+            thread: Some(task),
+        })
+    }
+
+    pub fn snapshot(&self) -> Result<Status, String> {
+        let finished = self.thread.as_ref().is_some_and(|t| t.is_finished());
+        let mut current = self
+            .shared
+            .status
+            .lock()
+            .map_err(|_| "Audio session interrupted.")?
+            .clone();
+        if let Some(e) = current.error {
+            return Err(e);
+        }
+        if current.phase != "finished" && finished {
+            return Err("Audio session stopped unexpectedly.".into());
+        }
+        for (i, meter) in self.shared.meters.iter().enumerate() {
+            current.levels[i] = meter.take_db()?;
+        }
+        Ok(current)
+    }
+
+    pub fn captions(&self) -> Result<Status, String> {
+        self.shared
+            .status
+            .lock()
+            .map(|s| s.clone())
+            .map_err(|_| "Audio session interrupted.".into())
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        if let Some(task) = self.thread.take() {
+            let _ = task.join();
+        }
+    }
+}

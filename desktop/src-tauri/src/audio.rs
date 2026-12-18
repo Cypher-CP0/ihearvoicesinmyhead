@@ -52,9 +52,9 @@ pub fn devices() -> Result<Devices, String> {
     })
 }
 
-// The real-time callback only publishes a peak. No sample buffers cross into the UI.
+// Publish only level data to the interface. PCM stays in Rust.
 #[derive(Default)]
-struct Meter {
+pub struct Meter {
     peak: AtomicU32,
     error: OnceLock<String>,
 }
@@ -74,7 +74,7 @@ impl Meter {
         self.peak.fetch_max(peak.to_bits(), Ordering::Relaxed);
     }
 
-    fn take_db(&self) -> Result<f32, String> {
+    pub fn take_db(&self) -> Result<f32, String> {
         if let Some(message) = self.error.get() {
             return Err(message.clone());
         }
@@ -83,38 +83,71 @@ impl Meter {
     }
 }
 
-struct Channel {
+use crate::pcm::{Frame, Framer, RATE};
+use crossbeam_channel::{Receiver, Sender, bounded};
+
+pub struct Channel {
     _stream: Stream,
-    meter: Arc<Meter>,
+    pub frames: Receiver<Frame>,
 }
 
-fn open<T: SizedSample>(device: &Device, config: StreamConfig) -> Result<Channel, String>
+fn open<T: SizedSample>(
+    device: &Device,
+    config: StreamConfig,
+    meter: Arc<Meter>,
+    send: Option<Sender<Frame>>,
+) -> Result<Stream, String>
 where
     f32: FromSample<T>,
 {
-    let meter = Arc::new(Meter::default());
-    let input = meter.clone();
     let errors = meter.clone();
+    let mut framer = send.map(|tx| Framer::new(config.channels, config.sample_rate, tx));
     let stream = device
         .build_input_stream(
             config,
-            move |data: &[T], _| input.feed(data),
-            move |err| {
-                if !matches!(err.kind(), ErrorKind::Xrun | ErrorKind::RealtimeDenied) {
-                    let _ = errors.error.set(err.to_string());
+            move |data: &[T], _| {
+                meter.feed(data);
+                if let Some(f) = &mut framer
+                    && let Err(msg) = f.push(data)
+                {
+                    let _ = meter.error.set(msg.to_owned());
                 }
             },
+            move |err| report(&errors, err),
             Some(Duration::from_secs(4)),
         )
         .map_err(|e| e.to_string())?;
     stream.play().map_err(|e| e.to_string())?;
-    Ok(Channel {
-        _stream: stream,
-        meter,
-    })
+    Ok(stream)
 }
 
-fn channel(device: Device, playback: bool) -> Result<Channel, String> {
+fn report(meter: &Meter, err: cpal::Error) {
+    if !matches!(err.kind(), ErrorKind::Xrun | ErrorKind::RealtimeDenied) {
+        let _ = meter.error.set(err.to_string());
+    }
+}
+
+pub fn device(id: &str, playback: bool) -> Result<Device, String> {
+    cpal::default_host()
+        .devices()
+        .map_err(|e| e.to_string())?
+        .find(|d| {
+            d.id().is_ok_and(|v| v.to_string() == id)
+                && if playback {
+                    d.supports_output()
+                } else {
+                    d.supports_input()
+                }
+        })
+        .ok_or_else(|| "Device disconnected. Refresh the device list.".into())
+}
+
+pub fn channel(
+    device: &Device,
+    playback: bool,
+    meter: Arc<Meter>,
+    capture: bool,
+) -> Result<Channel, String> {
     // Opening a render endpoint as an input requests shared WASAPI loopback.
     let config = if playback {
         device.default_output_config()
@@ -122,56 +155,68 @@ fn channel(device: Device, playback: bool) -> Result<Channel, String> {
         device.default_input_config()
     }
     .map_err(|e| e.to_string())?;
-    match config.sample_format() {
-        SampleFormat::F32 => open::<f32>(&device, config.into()),
-        SampleFormat::I16 => open::<i16>(&device, config.into()),
-        SampleFormat::I24 => open::<cpal::I24>(&device, config.into()),
-        SampleFormat::I32 => open::<i32>(&device, config.into()),
-        SampleFormat::U16 => open::<u16>(&device, config.into()),
+    let (tx, rx) = bounded(15);
+    let send = capture.then_some(tx);
+    let stream = match config.sample_format() {
+        SampleFormat::F32 => open::<f32>(device, config.into(), meter, send),
+        SampleFormat::I16 => open::<i16>(device, config.into(), meter, send),
+        SampleFormat::I24 => open::<cpal::I24>(device, config.into(), meter, send),
+        SampleFormat::I32 => open::<i32>(device, config.into(), meter, send),
+        SampleFormat::U16 => open::<u16>(device, config.into(), meter, send),
         other => Err(format!(
             "Unsupported audio format {other}. Try another device."
         )),
+    }?;
+    Ok(Channel {
+        _stream: stream,
+        frames: rx,
+    })
+}
+
+// Use shared-mode output conversion. Repeat each mono sample on both stereo channels.
+fn render(samples: &[i16], position: &mut usize, output: &mut [f32], channels: usize) {
+    for frame in output.chunks_mut(channels) {
+        let sample = samples.get(*position).copied().unwrap_or(0);
+        frame.fill(sample as f32 / 32768.0);
+        *position += 1;
     }
 }
 
-pub struct Check {
-    mic: Channel,
-    playback: Channel,
-}
-
-impl Check {
-    pub fn start(mic_id: &str, output_id: &str) -> Result<Self, String> {
-        let host = cpal::default_host();
-        let find = |d: &Device, id: &str| d.id().is_ok_and(|v| v.to_string() == id);
-        let mic = host
-            .input_devices()
-            .map_err(|e| e.to_string())?
-            .find(|d| find(d, mic_id))
-            .ok_or("Microphone unavailable. Refresh devices.")?;
-        let output = host
-            .output_devices()
-            .map_err(|e| e.to_string())?
-            .find(|d| find(d, output_id))
-            .ok_or("Playback unavailable. Refresh devices.")?;
-        // If either channel fails, Rust drops any stream that already opened.
-        Ok(Self {
-            mic: channel(mic, false).map_err(|e| format!("Microphone — {e}"))?,
-            playback: channel(output, true).map_err(|e| format!("Playback — {e}"))?,
-        })
-    }
-
-    pub fn levels(&self) -> Result<[f32; 2], String> {
-        Ok([
-            self.mic
-                .meter
-                .take_db()
-                .map_err(|e| format!("Microphone — {e}"))?,
-            self.playback
-                .meter
-                .take_db()
-                .map_err(|e| format!("Playback — {e}"))?,
-        ])
-    }
+pub fn play(
+    device: &Device,
+    samples: Vec<i16>,
+    errors: Arc<Meter>,
+) -> Result<(Stream, Receiver<()>), String> {
+    let mut position = 0;
+    let mut done = false;
+    let (tx, rx) = bounded(1);
+    let channels = device
+        .default_output_config()
+        .map_err(|e| e.to_string())?
+        .channels()
+        .min(2);
+    let config = StreamConfig {
+        channels,
+        sample_rate: RATE,
+        buffer_size: cpal::BufferSize::Default,
+    };
+    let stream = device
+        .build_output_stream(
+            config,
+            move |out: &mut [f32], _| {
+                render(&samples, &mut position, out, channels as usize);
+                // Leave a short silent tail so the last render buffer has time to play.
+                if !done && position >= samples.len() + RATE as usize / 5 {
+                    done = true;
+                    let _ = tx.try_send(());
+                }
+            },
+            move |err| report(&errors, err),
+            Some(Duration::from_secs(4)),
+        )
+        .map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
+    Ok((stream, rx))
 }
 
 #[cfg(test)]
@@ -211,16 +256,44 @@ mod tests {
             .find(|d| d.default)
             .expect("No default playback device");
         for _ in 0..2 {
-            let session = Check::start(&mic.id, &playback.id).unwrap();
+            let meters = [Arc::new(Meter::default()), Arc::new(Meter::default())];
+            let _input = channel(
+                &device(&mic.id, false).unwrap(),
+                false,
+                meters[0].clone(),
+                true,
+            )
+            .unwrap();
+            let _output = channel(
+                &device(&playback.id, true).unwrap(),
+                true,
+                meters[1].clone(),
+                true,
+            )
+            .unwrap();
             std::thread::sleep(Duration::from_millis(500));
-            assert!(
-                session
-                    .levels()
-                    .unwrap()
-                    .iter()
-                    .all(|db| (-80.0..=0.0).contains(db))
-            );
+            for m in meters {
+                assert!((-80.0..=0.0).contains(&m.take_db().unwrap()))
+            }
         }
+    }
+
+    #[test]
+    fn replay_uses_both_channels_and_ends_in_silence() {
+        let mut pos = 0;
+        let mut buf = [0_f32; 6];
+        render(&[16384, -8192], &mut pos, &mut buf, 2);
+        assert_eq!(buf, [0.5, 0.5, -0.25, -0.25, 0.0, 0.0]);
+    }
+
+    #[test]
+    #[ignore = "opens default playback with silent PCM"]
+    fn playback_device() {
+        let device = cpal::default_host().default_output_device().unwrap();
+        let meter = Arc::new(Meter::default());
+        let (_stream, done) = play(&device, vec![0; 1600], meter.clone()).unwrap();
+        done.recv_timeout(Duration::from_secs(4)).unwrap();
+        meter.take_db().unwrap();
     }
 
     #[test]

@@ -312,3 +312,31 @@ aside {
     transition: none;
   }
 }
+.preview {
+  display: grid;
+  grid-template-rows: auto repeat(2, minmax(0, 1fr));
+  padding-bottom: 8px;
+}
+.preview p {
+  margin: 0 21px;
+  align-items: center;
+  min-height: 0;
+}
+.preview p + p {
+  border-top: 1px solid #25453f;
+}
+.preview b {
+  overflow: auto;
+  max-height: 100%;
+  scrollbar-width: thin;
+  overflow-wrap: anywhere;
+  line-height: 1.3;
+  flex: 1;
+}
+.preview .waiting {
+  font-size: 16px;
+  color: #a5bdb6;
+}
+.preview span {
+  flex-shrink: 0;
+}
