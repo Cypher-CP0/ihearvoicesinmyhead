@@ -207,13 +207,27 @@ function DeviceRow({
   );
 }
 
-type Mode = "test" | "captions";
+type Mode = "translated" | "original" | "captions";
 type Status = {
-  phase: "loading" | "recording" | "playing" | "listening" | "finished";
+  phase:
+    | "loading"
+    | "recording"
+    | "translating"
+    | "playing"
+    | "listening"
+    | "finished";
   levels: Levels;
   seconds: number;
+  captions: string[];
+  translations: string[];
 };
-const starting: Status = { phase: "loading", levels: silent, seconds: 4 };
+const starting: Status = {
+  phase: "loading",
+  levels: silent,
+  seconds: 4,
+  captions: [],
+  translations: [],
+};
 
 function App() {
   const [devices, setDevices] = useState<Devices>({
@@ -230,6 +244,9 @@ function App() {
   const [status, setStatus] = useState<Status>(starting);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+  const [result, setResult] = useState<Status | null>(null);
+  const targetLanguage = languages[japanese ? 0 : 1];
+  const testing = mode === "translated" || mode === "original";
   const live = !!mode;
   const locked = live || busy;
 
@@ -237,6 +254,7 @@ function App() {
     setBusy(true);
     setError("");
     setMessage("");
+    setResult(null);
     try {
       await invoke("stop_session");
       const found = await invoke<Devices>("list_devices");
@@ -282,7 +300,11 @@ function App() {
         const next = await invoke<Status | null>("read_status");
         if (closed) return;
         if (!next || next.phase === "finished") {
-          if (next && mode === "test")
+          if (next && mode === "translated") {
+            setResult(next);
+            setMessage(targetLanguage + " replay finished.");
+          }
+          if (next && mode === "original")
             setMessage(
               "Playback finished. If you heard nothing, check your output device and volume.",
             );
@@ -308,13 +330,14 @@ function App() {
     setBusy(true);
     setError("");
     setMessage("");
+    setResult(null);
     setStatus(starting);
     try {
       await invoke("start_session", {
         mic,
         output,
         japanese,
-        captions: target === "captions",
+        mode: target,
       });
       setMode(target);
     } catch (e) {
@@ -330,19 +353,30 @@ function App() {
     ? message ||
       "Use headphones. Meeting playback includes every app on the selected device."
     : {
-        loading:
-          mode === "test"
-            ? "Opening your microphone…"
-            : "Loading English and Japanese speech and translation models…",
+        loading: testing
+          ? "Opening your microphone…"
+          : "Loading English and Japanese speech and translation models…",
         recording:
-          "Speak now. Playback begins in " + status.seconds + " seconds.",
+          "Speak now. Recording for " +
+          status.seconds +
+          (status.seconds === 1 ? " more second." : " more seconds."),
+        translating:
+          "Translating into " +
+          targetLanguage +
+          " and preparing the voice locally…",
         playing:
-          "Playing your microphone recording through the selected output…",
+          mode === "translated"
+            ? "Playing the " + targetLanguage + " translation…"
+            : "Playing your original microphone recording…",
         listening:
           "Listening to both sources. Pause briefly to see your translation.",
         finished: "Finishing…",
       }[status.phase];
+  const replay =
+    mode === "translated" && status.phase === "playing" ? status : result;
   function swap() {
+    setMessage("");
+    setResult(null);
     localStorage.setItem("speak", japanese ? "en" : "ja");
     setJapanese(!japanese);
   }
@@ -424,18 +458,18 @@ function App() {
         <button
           className="secondary"
           disabled={!ready || mode === "captions"}
-          onClick={() => (mode === "test" ? stop() : start("test"))}
+          onClick={() => (testing ? stop() : start("translated"))}
         >
-          {mode === "test" ? (
+          {testing ? (
             <Square weight="fill" size={15} />
           ) : (
             <Waveform size={21} />
           )}
-          {mode === "test" ? "Stop test" : "Test mic & replay"}
+          {testing ? "Stop test" : "Test mic → " + targetLanguage}
         </button>
         <button
           className="primary"
-          disabled={!ready || mode === "test"}
+          disabled={!ready || testing}
           onClick={() => (mode === "captions" ? stop() : start("captions"))}
         >
           {mode === "captions" ? (
@@ -446,8 +480,32 @@ function App() {
           {mode === "captions" ? "Stop subtitles" : "Start live translation"}
         </button>
       </footer>
+      {replay && (
+        <div className="replay" aria-live="polite">
+          <strong lang={japanese ? "en" : "ja"}>
+            {replay.translations[0]}
+          </strong>
+          <span lang={japanese ? "ja" : "en"}>{replay.captions[0]}</span>
+        </div>
+      )}
       <aside>
-        Each speaker’s translation appears above their original words.
+        {mode === "captions" ? (
+          "Each speaker’s translation appears above their original words."
+        ) : testing ? (
+          mode === "original" ? (
+            "Original mic check"
+          ) : (
+            "Translated mic test · " +
+            (japanese ? "Japanese → English" : "English → Japanese")
+          )
+        ) : (
+          <>
+            The mic test plays a translated voice.{" "}
+            <button disabled={!ready} onClick={() => start("original")}>
+              Test original voice instead
+            </button>
+          </>
+        )}
       </aside>
     </main>
   );

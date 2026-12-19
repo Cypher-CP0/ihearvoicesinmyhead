@@ -185,8 +185,9 @@ fn render(samples: &[i16], position: &mut usize, output: &mut [f32], channels: u
 pub fn play(
     device: &Device,
     samples: Vec<i16>,
-    errors: Arc<Meter>,
+    meter: Arc<Meter>,
 ) -> Result<(Stream, Receiver<()>), String> {
+    let errors = meter.clone();
     let mut position = 0;
     let mut done = false;
     let (tx, rx) = bounded(1);
@@ -205,6 +206,7 @@ pub fn play(
             config,
             move |out: &mut [f32], _| {
                 render(&samples, &mut position, out, channels as usize);
+                meter.feed(out);
                 // Leave a short silent tail so the last render buffer has time to play.
                 if !done && position >= samples.len() + RATE as usize / 5 {
                     done = true;

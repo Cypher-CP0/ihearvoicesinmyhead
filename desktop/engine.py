@@ -1,4 +1,4 @@
-"""Local streaming worker. stdin carries tagged PCM, stdout carries UTF-8 JSON events."""
+"""Local speech worker. stdin carries tagged live frames or one raw mic clip."""
 import json
 import logging
 import os
@@ -16,7 +16,7 @@ import ctranslate2
 import numpy as np
 import sentencepiece as spm
 from faster_whisper import WhisperModel
-from faster_whisper.vad import get_vad_model
+from faster_whisper.vad import get_vad_model, get_speech_timestamps, VadOptions
 
 RATE = 16000
 PACKET = 1600  # 100 ms, mono, little-endian i16
@@ -69,12 +69,17 @@ def load_asr(folder):
 
 
 class Pipeline:
-    def __init__(self, folder):
+    def __init__(self, folder, languages=("en", "ja")):
         self.asr = load_asr(folder)
-        self.translate = {
-            "en": Translator(folder / "quickmt-en-ja"),
-            "ja": Translator(folder / "quickmt-ja-en"),
-        }
+        models = {"en": "quickmt-en-ja", "ja": "quickmt-ja-en"}
+        self.translate = {lang: Translator(folder / models[lang]) for lang in languages}
+
+    def recognize_and_translate(self, audio, language):
+        text = self.transcribe(audio, language)
+        if not text:
+            return "", ""
+        source = meeting_terms(text) if language == "en" else text
+        return text, self.translate[language](source)
 
     def transcribe(self, audio, language):
         segments, _ = self.asr.transcribe(
@@ -163,17 +168,74 @@ def main(folder, language):
             return
         source, audio = item
         lang = languages[source]
-        text = pipeline.transcribe(audio, lang)
-        if text:
-            source_text = meeting_terms(text) if lang == "en" else text
-            translation = pipeline.translate[lang](source_text)
-            if translation:
-                emit(event="caption", source=source, text=text, translation=translation)
+        text, translation = pipeline.recognize_and_translate(audio, lang)
+        if translation:
+            emit(event="caption", source=source, text=text, translation=translation)
+
+
+def japanese_voice(text):
+    import av
+    import pyopenjtalk
+
+    samples, rate = pyopenjtalk.tts(text)
+    mono = np.clip(samples, -32768, 32767).astype(np.int16)
+    frame = av.AudioFrame.from_ndarray(mono[None, :], format="s16", layout="mono")
+    frame.sample_rate = rate
+    resampler = av.AudioResampler(format="s16", layout="mono", rate=RATE)
+    frames = resampler.resample(frame) + resampler.resample(None)
+    return np.concatenate([f.to_ndarray().ravel() for f in frames])
+
+
+def english_voice(text):
+    from win32com.client import Dispatch
+
+    voice = Dispatch("SAPI.SpVoice")
+    voices = voice.GetVoices()
+    for index in range(voices.Count):
+        token = voices.Item(index)
+        # The primary language ID is the low 10 bits of the Windows LANGID.
+        if int(token.GetAttribute("Language").split(";")[0], 16) & 0x3ff == 9:
+            voice.Voice = token
+            break
+    else:
+        raise RuntimeError("Missing English voice")
+    stream = Dispatch("SAPI.SpMemoryStream")
+    stream.Format.Type = 18  # SAFT16kHz16BitMono
+    voice.AllowAudioOutputFormatChangesOnNextSet = False
+    voice.AudioOutputStream = stream
+    voice.Speak(text, 16)  # SVSFIsNotXML, always treat translated text as plain text
+    return np.frombuffer(bytes(stream.GetData()), dtype="<i2")
+
+
+def replay(folder, language):
+    emit(event="ready")
+    clip = np.frombuffer(sys.stdin.buffer.read(), dtype="<i2").astype(np.float32) / 32768
+    spans = get_speech_timestamps(clip, VadOptions(min_speech_duration_ms=150))
+    if not spans:
+        emit(event="error", message="No speech detected. Try a short sentence during the countdown.")
+        return
+    pipeline = Pipeline(folder, [language])
+    audio = clip[spans[0]["start"]:spans[-1]["end"]]
+    text, translation = pipeline.recognize_and_translate(audio, language)
+    if not translation:
+        emit(event="error", message="Could not translate the clip. Check ‘I speak’ and try again.")
+        return
+    try:
+        samples = japanese_voice(translation) if language == "en" else english_voice(translation)
+        if not samples.size or not samples.any() or samples.size > RATE * 30:
+            raise ValueError("Invalid replay audio")
+    except Exception:
+        fix = ("Run setup_speech.py to install the Japanese voice." if language == "en"
+               else "Check the English desktop voice in Windows and run setup_speech.py.")
+        emit(event="error", message=f"Speech playback failed. {fix}")
+        return
+    emit(event="replay", text=text, translation=translation, audio=samples.tolist())
 
 
 if __name__ == "__main__":
     try:
-        main(Path(sys.argv[1]), sys.argv[2])
+        run = replay if sys.argv[3:] == ["replay"] else main
+        run(Path(sys.argv[1]), sys.argv[2])
     except Exception as exc:
         emit(event="error", message=f"Local model error ({type(exc).__name__}). Check the speech files.")
         raise

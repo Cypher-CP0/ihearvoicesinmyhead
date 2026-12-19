@@ -60,7 +60,7 @@ svg {
 .setup {
   max-width: 860px;
   margin: auto;
-  padding: 30px clamp(24px, 5vw, 48px);
+  padding: 22px clamp(24px, 5vw, 48px) 16px;
 }
 .brand {
   font-size: 21px;
@@ -83,7 +83,7 @@ h1 {
   font-size: 32px;
   line-height: 1.2;
   letter-spacing: -1.1px;
-  margin: 30px 0 22px;
+  margin: 22px 0 20px;
   font-weight: 650;
 }
 .languages {
@@ -141,7 +141,7 @@ select:enabled:hover {
 }
 .subhead {
   justify-content: space-between;
-  margin: 28px 0 12px;
+  margin: 20px 0 12px;
 }
 h2 {
   font-size: 18px;
@@ -242,6 +242,25 @@ aside {
   text-align: center;
   color: #566e66;
   font-size: 12px;
+}
+aside button {
+  display: inline;
+  font: inherit;
+  color: #12654e;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.replay {
+  display: grid;
+  gap: 2px;
+  margin-bottom: 10px;
+  text-align: center;
+  overflow-wrap: anywhere;
+  color: #12654e;
+}
+.replay span {
+  font-size: 13px;
+  color: #48635c;
 }
 .preview {
   background: #102724;

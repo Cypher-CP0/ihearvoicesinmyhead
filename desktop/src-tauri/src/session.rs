@@ -3,7 +3,7 @@ use crate::{
     pcm::{FRAME, RATE},
     speech::{Engine, Event},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     sync::{
         Arc, Mutex,
@@ -12,6 +12,14 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+#[derive(Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    Captions,
+    Translated,
+    Original,
+}
 
 #[derive(Clone, Serialize)]
 pub struct Status {
@@ -38,13 +46,8 @@ impl Shared {
         self.status.lock().unwrap().phase = name;
     }
 
-    fn run(
-        &self,
-        mic: String,
-        output: String,
-        captions: bool,
-        japanese: bool,
-    ) -> Result<(), String> {
+    fn run(&self, mic: String, output: String, mode: Mode, japanese: bool) -> Result<(), String> {
+        let captions = mode == Mode::Captions;
         let engine = if captions {
             Engine::start(japanese, || self.stopped())?
         } else {
@@ -55,11 +58,11 @@ impl Shared {
         }
         let input = audio::device(&mic, false)?;
         let output = audio::device(&output, true)?;
-        let other = audio::channel(&output, true, self.meters[1].clone(), captions)
-            .map_err(|e| format!("Playback — {e}"))?;
         let local = audio::channel(&input, false, self.meters[0].clone(), true)
             .map_err(|e| format!("Microphone — {e}"))?;
         if let Some(engine) = engine {
+            let other = audio::channel(&output, true, self.meters[1].clone(), true)
+                .map_err(|e| format!("Playback — {e}"))?;
             self.phase("listening");
             let mut last = [Instant::now(); 2];
             let mut last_text = [Instant::now(); 2];
@@ -121,15 +124,29 @@ impl Shared {
         if self.stopped() {
             return Ok(());
         }
-        let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
-        if peak < 32 {
+        if samples.iter().all(|s| s.unsigned_abs() < 32) {
             return Err("The microphone was silent. Check mute and try again.".into());
         }
+        if mode == Mode::Translated {
+            self.phase("translating");
+            let Some(replay) = Engine::translate_clip(samples, japanese, || self.stopped())? else {
+                return Ok(());
+            };
+            samples = replay.audio;
+            let mut status = self.status.lock().unwrap();
+            status.captions[0] = replay.text;
+            status.translations[0] = replay.translation;
+        }
+        if self.stopped() {
+            return Ok(());
+        }
+        let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
         // Limit gain on quiet inputs and leave headroom for headphones.
         let gain = (19000.0 / peak as f32).min(5.0);
         for s in &mut samples {
             *s = (*s as f32 * gain) as i16;
         }
+        let timeout = Duration::from_secs_f64(samples.len() as f64 / RATE as f64 + 3.0);
         let (_stream, done) = audio::play(&output, samples, self.meters[1].clone())
             .map_err(|e| format!("Could not play the microphone test. {e}"))?;
         self.phase("playing");
@@ -138,7 +155,7 @@ impl Shared {
             if done.recv_timeout(Duration::from_millis(40)).is_ok() {
                 break;
             }
-            if start.elapsed() > Duration::from_secs(7) {
+            if start.elapsed() > timeout {
                 return Err("Playback stalled. Try another output device.".into());
             }
         }
@@ -152,12 +169,7 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn start(
-        mic: String,
-        output: String,
-        captions: bool,
-        japanese: bool,
-    ) -> Result<Self, String> {
+    pub fn start(mic: String, output: String, mode: Mode, japanese: bool) -> Result<Self, String> {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             meters: Default::default(),
@@ -175,7 +187,7 @@ impl Session {
         let task = thread::Builder::new()
             .name("audio-session".into())
             .spawn(move || {
-                let result = worker.run(mic, output, captions, japanese);
+                let result = worker.run(mic, output, mode, japanese);
                 let mut status = worker.status.lock().unwrap();
                 status.error = result.err();
                 status.phase = "finished";

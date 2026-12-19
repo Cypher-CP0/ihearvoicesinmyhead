@@ -20,9 +20,17 @@ pub enum Event {
         text: String,
         translation: String,
     },
+    Replay(Replay),
     Error {
         message: String,
     },
+}
+
+#[derive(Deserialize, Debug)]
+pub struct Replay {
+    pub text: String,
+    pub translation: String,
+    pub audio: Vec<i16>,
 }
 
 fn assets() -> Result<PathBuf, String> {
@@ -55,17 +63,52 @@ pub struct Engine {
 
 impl Engine {
     pub fn start(japanese: bool, stopped: impl Fn() -> bool) -> Result<Option<Self>, String> {
-        Self::launch(&assets()?, japanese, stopped)
+        Self::launch(&assets()?, japanese, None, stopped)
     }
+    pub fn translate_clip(
+        clip: Vec<i16>,
+        japanese: bool,
+        stopped: impl Fn() -> bool,
+    ) -> Result<Option<Replay>, String> {
+        Self::replay(&assets()?, clip, japanese, stopped)
+    }
+
+    fn replay(
+        folder: &Path,
+        clip: Vec<i16>,
+        japanese: bool,
+        stopped: impl Fn() -> bool,
+    ) -> Result<Option<Replay>, String> {
+        let Some(engine) = Self::launch(folder, japanese, Some(clip), &stopped)? else {
+            return Ok(None);
+        };
+        let start = Instant::now();
+        while !stopped() {
+            if let Some(event) = engine.event()? {
+                return match event {
+                    Event::Replay(result) if !result.audio.is_empty() => Ok(Some(result)),
+                    _ => Err("The speech engine returned no translated audio.".into()),
+                };
+            }
+            if start.elapsed() > Duration::from_secs(180) {
+                return Err("Translating the microphone test timed out.".into());
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        Ok(None)
+    }
+
     fn launch(
         folder: &Path,
         japanese: bool,
+        clip: Option<Vec<i16>>,
         stopped: impl Fn() -> bool,
     ) -> Result<Option<Self>, String> {
         let mut process = Command::new(folder.join(r"engine\Scripts\python.exe"))
             .args(["-I", "-B", "-u", "-c", include_str!("../../engine.py")])
             .arg(folder)
             .arg(if japanese { "ja" } else { "en" })
+            .arg(if clip.is_some() { "replay" } else { "live" })
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -84,6 +127,12 @@ impl Engine {
             events,
         };
         thread::spawn(move || {
+            if let Some(clip) = clip {
+                // Closing stdin ends the single utterance, including any final word.
+                let bytes: Vec<_> = clip.into_iter().flat_map(i16::to_le_bytes).collect();
+                let _ = input.write_all(&bytes);
+                return;
+            }
             let mut bytes = [0u8; 1 + FRAME * 2];
             while let Ok((tag, frame)) = audio.recv() {
                 bytes[0] = tag;
@@ -147,12 +196,46 @@ impl Drop for Engine {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "requires local models, an English desktop voice and English PCM"]
+    fn translated_replay() {
+        let root = std::env::var_os("RELAY_TEST_MODELS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| assets().unwrap());
+        let raw = std::fs::read(std::env::var("RELAY_TEST_PCM").unwrap()).unwrap();
+        let mut clip: Vec<_> = raw
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        clip.resize(4 * crate::pcm::RATE as usize, 0);
+        let ja = Engine::replay(&root, clip.clone(), false, || false)
+            .unwrap()
+            .unwrap();
+        assert_ne!(ja.audio, clip);
+        assert!(
+            ja.translation
+                .chars()
+                .any(|c| matches!(c,'ぁ'..='ヿ'|'一'..='鿿'))
+        );
+        assert!(ja.audio.iter().any(|s| s.unsigned_abs() > 100));
+        let en = Engine::replay(&root, ja.audio, true, || false)
+            .unwrap()
+            .unwrap();
+        assert!(en.text.chars().any(|c| matches!(c,'ぁ'..='ヿ'|'一'..='鿿')));
+        assert!(en.translation.chars().any(|c| c.is_ascii_alphabetic()));
+        assert!(en.audio.iter().any(|s| s.unsigned_abs() > 100));
+        let silence = Engine::replay(&root, vec![0; 64000], false, || false).unwrap_err();
+        assert!(silence.contains("No speech detected"));
+    }
+
+    #[test]
     #[ignore = "requires installed models and an English 16 kHz PCM speech clip"]
     fn translate_speech() {
         let root = std::env::var_os("RELAY_TEST_MODELS")
             .map(PathBuf::from)
             .unwrap_or_else(|| assets().unwrap());
-        let engine = Engine::launch(&root, false, || false).unwrap().unwrap();
+        let engine = Engine::launch(&root, false, None, || false)
+            .unwrap()
+            .unwrap();
         let raw = std::fs::read(std::env::var("RELAY_TEST_PCM").unwrap()).unwrap();
         let mut samples = vec![0; 8000];
         samples.extend(

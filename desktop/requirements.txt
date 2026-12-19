@@ -1,3 +1,4 @@
+annotated-types==0.8.0
 anyio==4.16.0
 av==19.1.0
 click==8.5.1
@@ -17,9 +18,16 @@ numpy==2.5.5
 onnxruntime==1.32.0
 packaging==26.4
 protobuf==7.37.0
+pydantic-core==2.50.5
+pydantic==2.14.4
+pyopenjtalk-plus==0.4.1.post11
+pywin32==312
 PyYAML==6.0.5
 sentencepiece==0.2.1
+sudachidict_core==20261015
+sudachipy==0.7.0
 tokenizers==0.23.3
 tqdm==4.70.2
 truststore==0.10.5
 typing_extensions==4.16.0
+typing-inspection==0.4.5
