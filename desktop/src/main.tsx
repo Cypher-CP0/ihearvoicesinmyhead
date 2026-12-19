@@ -49,6 +49,8 @@ function Captions() {
   const [japanese, setJapanese] = useState(false);
   const [error, setError] = useState("");
   const [listening, setListening] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
+  const [warning, setWarning] = useState("");
   const close = () => window.__TAURI__?.window.getCurrentWindow().close();
   useEffect(() => {
     let closed = false;
@@ -61,6 +63,8 @@ function Captions() {
       try {
         const status = await invoke<{
           phase: string;
+          speaking: boolean;
+          warning: string | null;
           captions: string[];
           translations: string[];
           japanese: boolean;
@@ -68,6 +72,8 @@ function Captions() {
         if (closed) return;
         if (!status || status.phase === "finished") return;
         setListening(status.phase === "listening");
+        setSpeaking(status.speaking);
+        setWarning(status.warning || "");
         setLines(status.captions);
         setTranslations(status.translations);
         setJapanese(status.japanese);
@@ -87,10 +93,13 @@ function Captions() {
     <main className="preview">
       <header data-tauri-drag-region>
         <DotsSixVertical size={20} />
-        {listening
-          ? "Live translation   ·   English ↔ 日本語"
-          : "Loading speech and translation models…"}
-        <button onClick={close} aria-label="Stop subtitles">
+        {warning ||
+          (listening
+            ? speaking
+              ? "Speaking your translation…"
+              : "Live translation   ·   English ↔ 日本語"
+            : "Loading speech and translation models…")}
+        <button onClick={close} aria-label="Stop translation">
           <X size={18} />
         </button>
       </header>
@@ -218,6 +227,8 @@ type Status = {
     | "finished";
   levels: Levels;
   seconds: number;
+  speaking: boolean;
+  warning: string | null;
   captions: string[];
   translations: string[];
 };
@@ -225,6 +236,8 @@ const starting: Status = {
   phase: "loading",
   levels: silent,
   seconds: 4,
+  speaking: false,
+  warning: null,
   captions: [],
   translations: [],
 };
@@ -236,6 +249,11 @@ function App() {
   });
   const [mic, setMic] = useState("");
   const [output, setOutput] = useState("");
+  const [route, setRoute] = useState("preview");
+  const separate = route !== "preview" && route !== "off";
+  const destinationMissing =
+    separate &&
+    (route === output || !devices.outputs.some((d) => d.id === route));
   const [japanese, setJapanese] = useState(
     localStorage.getItem("speak") === "ja",
   );
@@ -338,6 +356,12 @@ function App() {
         output,
         japanese,
         mode: target,
+        voice:
+          target !== "captions"
+            ? { kind: "off" }
+            : separate
+              ? { kind: "output", device: route }
+              : { kind: route },
       });
       setMode(target);
     } catch (e) {
@@ -349,9 +373,14 @@ function App() {
 
   const levels = status.levels;
   const ready = !!mic && !!output && !busy;
+  const guidance =
+    route === "preview"
+      ? "Use headphones. Your translated voice plays after each pause."
+      : route === "off"
+        ? "Live captions only. The mic test still plays a voice preview."
+        : "For calls, choose a virtual cable here and its paired microphone in the meeting app.";
   const hint = !mode
-    ? message ||
-      "Use headphones. Meeting playback includes every app on the selected device."
+    ? message || guidance
     : {
         loading: testing
           ? "Opening your microphone…"
@@ -369,7 +398,14 @@ function App() {
             ? "Playing the " + targetLanguage + " translation…"
             : "Playing your original microphone recording…",
         listening:
-          "Listening to both sources. Pause briefly to see your translation.",
+          status.warning ||
+          (status.speaking
+            ? separate
+              ? "Sending translated speech to the selected output only…"
+              : "Playing your translation. Incoming captions pause during preview."
+            : route === "off"
+              ? "Listening to both sources. Captions only."
+              : "Listening to both sources. Pause to hear your translated voice."),
         finished: "Finishing…",
       }[status.phase];
   const replay =
@@ -445,9 +481,51 @@ function App() {
           live={live}
           db={levels[1]}
         />
+        <section className="row voice-row">
+          <label htmlFor="live-voice">
+            <Waveform size={21} />
+            My live voice
+          </label>
+          <div className="select">
+            <select
+              id="live-voice"
+              disabled={locked}
+              value={route}
+              onChange={(e) => {
+                setRoute(e.target.value);
+                setMessage("");
+                setResult(null);
+                setError("");
+              }}
+            >
+              <option value="preview">
+                Preview in {targetLanguage} on meeting playback
+              </option>
+              <option value="off">Captions only</option>
+              {destinationMissing && (
+                <option value={route} disabled>
+                  Choose a separate output
+                </option>
+              )}
+              <optgroup label="Send translated voice only to">
+                {devices.outputs
+                  .filter((d) => d.id !== output)
+                  .map((d) => (
+                    <option key={d.id} value={d.id}>
+                      Only to {d.name}
+                    </option>
+                  ))}
+              </optgroup>
+            </select>
+            <CaretDown size={15} />
+          </div>
+        </section>
       </div>
-      {error ? (
-        <p role="alert">{error}</p>
+      {error || destinationMissing ? (
+        <p role="alert">
+          {error ||
+            "Voice destination unavailable. Choose a separate voice output or preview."}
+        </p>
       ) : (
         <p className="hint" role="status">
           <Headphones size={18} />
@@ -469,7 +547,7 @@ function App() {
         </button>
         <button
           className="primary"
-          disabled={!ready || testing}
+          disabled={!ready || testing || destinationMissing}
           onClick={() => (mode === "captions" ? stop() : start("captions"))}
         >
           {mode === "captions" ? (
@@ -477,7 +555,7 @@ function App() {
           ) : (
             <ClosedCaptioning size={21} />
           )}
-          {mode === "captions" ? "Stop subtitles" : "Start live translation"}
+          {mode === "captions" ? "Stop translation" : "Start live translation"}
         </button>
       </footer>
       {replay && (
@@ -490,7 +568,7 @@ function App() {
       )}
       <aside>
         {mode === "captions" ? (
-          "Each speaker’s translation appears above their original words."
+          "Voice matching uses only your microphone and resets when you stop."
         ) : testing ? (
           mode === "original" ? (
             "Original mic check"
@@ -500,7 +578,7 @@ function App() {
           )
         ) : (
           <>
-            The mic test plays a translated voice.{" "}
+            The mic test previews your matched voice.{" "}
             <button disabled={!ready} onClick={() => start("original")}>
               Test original voice instead
             </button>

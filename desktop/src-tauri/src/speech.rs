@@ -21,6 +21,12 @@ pub enum Event {
         translation: String,
     },
     Replay(Replay),
+    Voice {
+        audio: Vec<i16>,
+    },
+    Warning {
+        message: String,
+    },
     Error {
         message: String,
     },
@@ -55,6 +61,12 @@ fn assets() -> Result<PathBuf, String> {
 
 const STOPPED: &str =
     "The local speech engine stopped. Check the speech installation and restart subtitles.";
+enum WorkerMode {
+    Live,
+    Captions,
+    Replay(Vec<i16>),
+}
+
 pub struct Engine {
     process: Child,
     frames: Sender<(u8, Frame)>,
@@ -62,8 +74,17 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn start(japanese: bool, stopped: impl Fn() -> bool) -> Result<Option<Self>, String> {
-        Self::launch(&assets()?, japanese, None, stopped)
+    pub fn start(
+        japanese: bool,
+        speak: bool,
+        stopped: impl Fn() -> bool,
+    ) -> Result<Option<Self>, String> {
+        let mode = if speak {
+            WorkerMode::Live
+        } else {
+            WorkerMode::Captions
+        };
+        Self::launch(&assets()?, japanese, mode, stopped)
     }
     pub fn translate_clip(
         clip: Vec<i16>,
@@ -79,7 +100,8 @@ impl Engine {
         japanese: bool,
         stopped: impl Fn() -> bool,
     ) -> Result<Option<Replay>, String> {
-        let Some(engine) = Self::launch(folder, japanese, Some(clip), &stopped)? else {
+        let Some(engine) = Self::launch(folder, japanese, WorkerMode::Replay(clip), &stopped)?
+        else {
             return Ok(None);
         };
         let start = Instant::now();
@@ -101,14 +123,18 @@ impl Engine {
     fn launch(
         folder: &Path,
         japanese: bool,
-        clip: Option<Vec<i16>>,
+        mode: WorkerMode,
         stopped: impl Fn() -> bool,
     ) -> Result<Option<Self>, String> {
         let mut process = Command::new(folder.join(r"engine\Scripts\python.exe"))
             .args(["-I", "-B", "-u", "-c", include_str!("../../engine.py")])
             .arg(folder)
             .arg(if japanese { "ja" } else { "en" })
-            .arg(if clip.is_some() { "replay" } else { "live" })
+            .arg(match &mode {
+                WorkerMode::Replay(_) => "replay",
+                WorkerMode::Live => "live",
+                WorkerMode::Captions => "captions",
+            })
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -127,7 +153,7 @@ impl Engine {
             events,
         };
         thread::spawn(move || {
-            if let Some(clip) = clip {
+            if let WorkerMode::Replay(clip) = mode {
                 // Closing stdin ends the single utterance, including any final word.
                 let bytes: Vec<_> = clip.into_iter().flat_map(i16::to_le_bytes).collect();
                 let _ = input.write_all(&bytes);
@@ -233,7 +259,7 @@ mod tests {
         let root = std::env::var_os("RELAY_TEST_MODELS")
             .map(PathBuf::from)
             .unwrap_or_else(|| assets().unwrap());
-        let engine = Engine::launch(&root, false, None, || false)
+        let engine = Engine::launch(&root, false, WorkerMode::Live, || false)
             .unwrap()
             .unwrap();
         let raw = std::fs::read(std::env::var("RELAY_TEST_PCM").unwrap()).unwrap();
@@ -250,12 +276,23 @@ mod tests {
         }
         let start = Instant::now();
         let mut results = vec![];
+        let mut spoken = false;
         while start.elapsed() < Duration::from_secs(20) {
+            let event = engine.event().unwrap();
+            if let Some(Event::Voice { ref audio }) = event {
+                assert!(!results.is_empty(), "Speech arrived before the caption");
+                assert!(audio.iter().any(|s| s.unsigned_abs() > 100));
+                assert!(!spoken, "Duplicate voice output");
+                spoken = true;
+            }
+            if let Some(Event::Warning { ref message }) = event {
+                panic!("{message}");
+            }
             if let Some(Event::Caption {
                 source,
                 text,
                 translation,
-            }) = engine.event().unwrap()
+            }) = event
             {
                 assert_eq!(source, 0);
                 assert!(!text.is_empty());
@@ -266,12 +303,12 @@ mod tests {
                 );
                 results.push((text, translation));
             }
-            if !results.is_empty() && start.elapsed() > Duration::from_secs(2) {
+            if spoken && start.elapsed() > Duration::from_secs(2) {
                 break;
             }
             thread::sleep(Duration::from_millis(30));
         }
         assert!(!results.is_empty(), "No translations returned");
-        println!("Received {} bilingual captions", results.len());
+        assert!(spoken, "No translated audio after the caption");
     }
 }

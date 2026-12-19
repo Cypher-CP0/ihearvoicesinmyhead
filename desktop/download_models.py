@@ -1,4 +1,4 @@
-"""Download only pinned CTranslate2 weights, vocabularies and tokenizers."""
+"""Download pinned speech, translation and voice model assets."""
 import hashlib
 import json
 import sys
@@ -25,6 +25,7 @@ def install(root, item):
     folder.mkdir(parents=True, exist_ok=True)
     for name, checksum in meta["files"].items():
         path = folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
         if path.is_file() and digest(path, checksum) == checksum:
             continue
         url = f"https://huggingface.co/{repo}/resolve/{meta['revision']}/{name}"

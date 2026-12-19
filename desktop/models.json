@@ -29,5 +29,12 @@
       "tokenizer.json": "7818adb6de9fa3064d3ff81226fdd675be1f6344",
       "vocabulary.txt": "c9074644d9d1205686f16d411564729461324b75"
     }
+  },
+  "moonbox-dev/OpenVoiceV2-ONNX": {
+    "revision": "1be2e319a10a88ff2d268eb1ec2977740df729f2",
+    "files": {
+      "fp16/ref_encoder.onnx": "50742432520f98aabe70148674109fbe66a33f3a73fa5cd014edd600830b6321",
+      "fp16/converter.onnx": "22a79ab872d1fd3b9da5853f7725b97fddac1a6eee18f8478ea5d010973fa4c3"
+    }
   }
 }

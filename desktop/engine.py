@@ -131,8 +131,13 @@ class Segmenter:
                 self.quiet = self.voiced = 0
 
 
+output_lock = threading.Lock()
+
+
 def emit(**fields):
-    print(json.dumps(fields, ensure_ascii=True), flush=True)
+    line = json.dumps(fields, ensure_ascii=True)
+    with output_lock:
+        print(line, flush=True)
 
 
 def capture(segments, pending):
@@ -155,11 +160,14 @@ def capture(segments, pending):
         pending.put(None)
 
 
-def main(folder, language):
+def main(folder, language, speak=True):
     pipeline = Pipeline(folder)
     languages = [language, "ja" if language == "en" else "en"]
     segments = [Segmenter(), Segmenter()]
     pending = queue.Queue(maxsize=5)
+    voices = queue.Queue(maxsize=2) if speak else None
+    if speak:
+        threading.Thread(target=voice_worker, args=(voices, folder, language), daemon=True).start()
     emit(event="ready", device=pipeline.asr.model.device)
     threading.Thread(target=capture, args=(segments, pending), daemon=True).start()
     while (item := pending.get()) is not None:
@@ -171,19 +179,30 @@ def main(folder, language):
         text, translation = pipeline.recognize_and_translate(audio, lang)
         if translation:
             emit(event="caption", source=source, text=text, translation=translation)
+            # Only the wearer's mic can drive outgoing speech or update their voice.
+            if source == 0 and voices is not None:
+                try:
+                    voices.put_nowait((translation, audio))
+                except queue.Full:
+                    emit(event="warning", message="Voice busy. Skipped one phrase. Pause between sentences.")
+
+
+def resample(samples, rate, target):
+    import av
+
+    frame = av.AudioFrame.from_ndarray(np.ascontiguousarray(samples[None], dtype=np.float32),
+                                       format="flt", layout="mono")
+    frame.sample_rate = rate
+    resampler = av.AudioResampler(format="flt", layout="mono", rate=target)
+    frames = resampler.resample(frame) + resampler.resample(None)
+    return np.concatenate([f.to_ndarray().ravel() for f in frames])
 
 
 def japanese_voice(text):
-    import av
     import pyopenjtalk
 
     samples, rate = pyopenjtalk.tts(text)
-    mono = np.clip(samples, -32768, 32767).astype(np.int16)
-    frame = av.AudioFrame.from_ndarray(mono[None, :], format="s16", layout="mono")
-    frame.sample_rate = rate
-    resampler = av.AudioResampler(format="s16", layout="mono", rate=RATE)
-    frames = resampler.resample(frame) + resampler.resample(None)
-    return np.concatenate([f.to_ndarray().ravel() for f in frames])
+    return resample(samples / 32768, rate, 22050)
 
 
 def english_voice(text):
@@ -204,7 +223,79 @@ def english_voice(text):
     voice.AllowAudioOutputFormatChangesOnNextSet = False
     voice.AudioOutputStream = stream
     voice.Speak(text, 16)  # SVSFIsNotXML, always treat translated text as plain text
-    return np.frombuffer(bytes(stream.GetData()), dtype="<i2")
+    samples = np.frombuffer(bytes(stream.GetData()), dtype="<i2")
+    return resample(samples.astype(np.float32) / 32768, RATE, 22050)
+
+
+class VoiceMatch:
+    """Session-only OpenVoice V2 matching. Never persist a voice or take a file reference."""
+    def __init__(self, folder):
+        import onnxruntime as ort
+
+        models = folder / "OpenVoiceV2-ONNX" / "fp16"
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 4
+        options.log_severity_level = 3
+
+        def load(name):
+            return ort.InferenceSession(str(models / name), options,
+                                        providers=["CPUExecutionProvider"])
+
+        self.encoder = load("ref_encoder.onnx")
+        self.converter = load("converter.onnx")
+        self.references = deque(maxlen=4)
+        self.window = np.hanning(1025)[:-1].astype(np.float32)
+        self.rng = np.random.default_rng(0)
+
+    def features(self, audio):
+        padded = np.pad(audio, 384, mode="reflect")
+        frames = np.lib.stride_tricks.sliding_window_view(padded, 1024)[::256]
+        power = np.abs(np.fft.rfft(frames * self.window)) ** 2
+        return np.sqrt(power + 1e-6).astype(np.float32)[None]
+
+    def embedding(self, features):
+        return self.encoder.run(None, {"spec": features})[0][:, :, None]
+
+    def speak(self, language, text, mic):
+        # Average recent mic phrases so a short word cannot replace a good reference.
+        if not self.references or len(mic) >= RATE:
+            ref = resample(mic, RATE, 22050)
+            ref *= min(20.0, 0.85 / max(float(np.abs(ref).max()), 1e-5))
+            self.references.append((self.embedding(self.features(ref)), min(len(mic), RATE * 5)))
+        embeddings, weights = zip(*self.references)
+        target = np.average(embeddings, axis=0, weights=weights).astype(np.float32)
+        base = japanese_voice(text) if language == "en" else english_voice(text)
+        if not 0 < base.size <= 22050 * 30:
+            raise ValueError("Invalid speech duration")
+        features = self.features(base)
+        generated = self.converter.run(None, {
+            "spec": features.transpose(0, 2, 1).copy(),
+            "src_se": self.embedding(features),
+            "tgt_se": target,
+            "noise": self.rng.standard_normal((1, 192, features.shape[1]), dtype=np.float32),
+        })[0]
+        audio = resample(generated.ravel(), 22050, RATE)
+        peak = np.abs(audio).max()
+        if not np.isfinite(peak) or peak < 1e-5:
+            raise ValueError("Invalid voice output")
+        return (audio * (19000 / peak)).astype(np.int16)
+
+
+def voice_worker(jobs, folder, language):
+    # Synthesis runs independently of recognition. Don't block captions on speech.
+    voice = None
+    while True:
+        translation, audio = jobs.get()
+        try:
+            if voice is None:
+                if language == "ja":
+                    import pythoncom
+                    pythoncom.CoInitialize()
+                voice = VoiceMatch(folder)
+            samples = voice.speak(language, translation, audio)
+            emit(event="voice", audio=samples.tolist())
+        except Exception:
+            emit(event="warning", message="Voice matching failed. Check voice setup or use captions only.")
 
 
 def replay(folder, language):
@@ -221,21 +312,19 @@ def replay(folder, language):
         emit(event="error", message="Could not translate the clip. Check ‘I speak’ and try again.")
         return
     try:
-        samples = japanese_voice(translation) if language == "en" else english_voice(translation)
-        if not samples.size or not samples.any() or samples.size > RATE * 30:
-            raise ValueError("Invalid replay audio")
+        samples = VoiceMatch(folder).speak(language, translation, audio)
     except Exception:
-        fix = ("Run setup_speech.py to install the Japanese voice." if language == "en"
-               else "Check the English desktop voice in Windows and run setup_speech.py.")
-        emit(event="error", message=f"Speech playback failed. {fix}")
+        emit(event="error", message="Voice matching failed. Run setup_speech.py and check the voice files.")
         return
     emit(event="replay", text=text, translation=translation, audio=samples.tolist())
 
 
 if __name__ == "__main__":
     try:
-        run = replay if sys.argv[3:] == ["replay"] else main
-        run(Path(sys.argv[1]), sys.argv[2])
+        if sys.argv[3:] == ["replay"]:
+            replay(Path(sys.argv[1]), sys.argv[2])
+        else:
+            main(Path(sys.argv[1]), sys.argv[2], speak=sys.argv[3:] != ["captions"])
     except Exception as exc:
         emit(event="error", message=f"Local model error ({type(exc).__name__}). Check the speech files.")
         raise

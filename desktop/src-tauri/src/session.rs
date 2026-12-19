@@ -21,6 +21,27 @@ pub enum Mode {
     Original,
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum VoiceRoute {
+    Preview,
+    Output { device: String },
+    Off,
+}
+
+impl VoiceRoute {
+    fn destination<'a>(&'a self, meeting: &'a str) -> Result<Option<&'a str>, String> {
+        match self {
+            Self::Preview => Ok(Some(meeting)),
+            Self::Output { device } if device == meeting || device.is_empty() => {
+                Err("Choose a voice output separate from meeting playback.".into())
+            }
+            Self::Output { device } => Ok(Some(device)),
+            Self::Off => Ok(None),
+        }
+    }
+}
+
 #[derive(Clone, Serialize)]
 pub struct Status {
     pub phase: &'static str,
@@ -29,6 +50,8 @@ pub struct Status {
     translations: [String; 2],
     japanese: bool,
     seconds: u32,
+    speaking: bool,
+    warning: Option<String>,
     error: Option<String>,
 }
 
@@ -46,10 +69,22 @@ impl Shared {
         self.status.lock().unwrap().phase = name;
     }
 
-    fn run(&self, mic: String, output: String, mode: Mode, japanese: bool) -> Result<(), String> {
+    fn run(
+        &self,
+        mic: String,
+        output: String,
+        mode: Mode,
+        japanese: bool,
+        voice: VoiceRoute,
+    ) -> Result<(), String> {
         let captions = mode == Mode::Captions;
+        let destination = if captions {
+            voice.destination(&output)?
+        } else {
+            None
+        };
         let engine = if captions {
-            Engine::start(japanese, || self.stopped())?
+            Engine::start(japanese, destination.is_some(), || self.stopped())?
         } else {
             None
         };
@@ -63,10 +98,30 @@ impl Shared {
         if let Some(engine) = engine {
             let other = audio::channel(&output, true, self.meters[1].clone(), true)
                 .map_err(|e| format!("Playback — {e}"))?;
+            let player = destination
+                .map(|id| {
+                    let device = audio::device(id, true)?;
+                    audio::LivePlayer::open(&device, self.meters[1].clone())
+                        .map_err(|e| format!("Voice output — {e}"))
+                })
+                .transpose()?;
+            let preview = matches!(voice, VoiceRoute::Preview);
+            let mut suppress_until = Instant::now();
+            let mut speaking = false;
             self.phase("listening");
             let mut last = [Instant::now(); 2];
             let mut last_text = [Instant::now(); 2];
             while !self.stopped() {
+                let playing = player.as_ref().is_some_and(audio::LivePlayer::playing);
+                if speaking != playing {
+                    speaking = playing;
+                    self.status.lock().unwrap().speaking = playing;
+                }
+                if preview && playing {
+                    // Drain headphone loopback but send silence during local monitoring.
+                    // Leave the physical mic live and allow for Bluetooth's render delay.
+                    suppress_until = Instant::now() + Duration::from_millis(400);
+                }
                 for (i, channel) in [&local, &other].iter().enumerate() {
                     let frame = match channel.frames.try_recv() {
                         Ok(frame) => frame,
@@ -76,20 +131,32 @@ impl Shared {
                         Err(_) => continue,
                     };
                     last[i] = Instant::now();
-                    engine.submit(i, frame)?;
+                    let muted = i == 1 && Instant::now() < suppress_until;
+                    engine.submit(i, if muted { [0; FRAME] } else { frame })?;
                 }
                 while let Some(event) = engine.event()? {
-                    if let Event::Caption {
-                        source,
-                        text,
-                        translation,
-                    } = event
-                        && source < 2
-                    {
-                        let mut state = self.status.lock().unwrap();
-                        state.captions[source] = text;
-                        state.translations[source] = translation;
-                        last_text[source] = Instant::now();
+                    match event {
+                        Event::Caption {
+                            source,
+                            text,
+                            translation,
+                        } if source < 2 => {
+                            let mut state = self.status.lock().unwrap();
+                            state.captions[source] = text;
+                            state.translations[source] = translation;
+                            last_text[source] = Instant::now();
+                        }
+                        Event::Voice { audio } => {
+                            if let Some(player) = &player {
+                                let accepted = player.enqueue(audio);
+                                self.status.lock().unwrap().warning = (!accepted)
+                                    .then(|| "Voice output busy. Skipped one phrase.".into());
+                            }
+                        }
+                        Event::Warning { message } => {
+                            self.status.lock().unwrap().warning = Some(message);
+                        }
+                        _ => {}
                     }
                 }
                 for (index, time) in last_text.iter_mut().enumerate() {
@@ -169,7 +236,13 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn start(mic: String, output: String, mode: Mode, japanese: bool) -> Result<Self, String> {
+    pub fn start(
+        mic: String,
+        output: String,
+        mode: Mode,
+        japanese: bool,
+        voice: VoiceRoute,
+    ) -> Result<Self, String> {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             meters: Default::default(),
@@ -180,6 +253,8 @@ impl Session {
                 translations: Default::default(),
                 japanese,
                 seconds: 4,
+                speaking: false,
+                warning: None,
                 error: None,
             }),
         });
@@ -187,7 +262,7 @@ impl Session {
         let task = thread::Builder::new()
             .name("audio-session".into())
             .spawn(move || {
-                let result = worker.run(mic, output, mode, japanese);
+                let result = worker.run(mic, output, mode, japanese, voice);
                 let mut status = worker.status.lock().unwrap();
                 status.error = result.err();
                 status.phase = "finished";
@@ -234,5 +309,24 @@ impl Drop for Session {
         if let Some(task) = self.thread.take() {
             let _ = task.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_destination_never_falls_back_to_headphones() {
+        assert_eq!(
+            VoiceRoute::Preview.destination("phones").unwrap(),
+            Some("phones")
+        );
+        assert_eq!(VoiceRoute::Off.destination("phones").unwrap(), None);
+        let cable = VoiceRoute::Output {
+            device: "cable".into(),
+        };
+        assert_eq!(cable.destination("phones").unwrap(), Some("cable"));
+        assert!(cable.destination("cable").is_err());
     }
 }

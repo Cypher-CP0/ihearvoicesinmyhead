@@ -163,7 +163,10 @@ h2 {
   display: grid;
   grid-template-columns: 165px minmax(0, 1fr);
   gap: 10px;
-  padding: 18px 0 13px;
+  padding: 15px 0 10px;
+}
+.row.voice-row {
+  padding-block: 12px;
 }
 .row + .row {
   border-top: 1px solid #e2ebe7;
@@ -299,20 +302,30 @@ aside button {
 }
 @media (max-height: 650px) {
   .setup {
-    padding-block: 16px;
+    padding-block: 10px;
   }
   h1 {
-    margin: 16px 0 13px;
+    margin: 10px 0;
     font-size: 27px;
   }
   .subhead {
-    margin: 15px 0 8px;
+    margin: 9px 0 5px;
+  }
+  .languages select,
+  .swap {
+    height: 42px;
+  }
+  .hint {
+    margin-top: 8px;
+  }
+  .row.voice-row {
+    padding-block: 6px;
   }
   .row {
-    padding: 12px 0 7px;
+    padding: 9px 0 5px;
   }
   footer {
-    margin-top: 17px;
+    margin-top: 12px;
   }
 }
 @media (max-width: 640px) {

@@ -6,7 +6,7 @@ use serde::Serialize;
 use std::{
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -182,6 +182,82 @@ fn render(samples: &[i16], position: &mut usize, output: &mut [f32], channels: u
     }
 }
 
+fn playback_config(device: &Device) -> Result<StreamConfig, String> {
+    let channels = device
+        .default_output_config()
+        .map_err(|e| e.to_string())?
+        .channels()
+        .min(2);
+    Ok(StreamConfig {
+        channels,
+        sample_rate: RATE,
+        buffer_size: cpal::BufferSize::Default,
+    })
+}
+
+// Keep a single output stream alive between phrases. The callback never waits for inference.
+pub struct LivePlayer {
+    _stream: Stream,
+    queue: Sender<Vec<i16>>,
+    pending: Arc<AtomicUsize>,
+}
+
+impl LivePlayer {
+    pub fn open(device: &Device, errors: Arc<Meter>) -> Result<Self, String> {
+        let config = playback_config(device)?;
+        let channels = config.channels as usize;
+        let (queue, items) = bounded::<Vec<i16>>(2);
+        let pending = Arc::new(AtomicUsize::new(0));
+        let count = pending.clone();
+        let mut current = Vec::new();
+        let mut position = 0;
+        let stream = device
+            .build_output_stream(
+                config,
+                move |out: &mut [f32], _| {
+                    if current.is_empty() {
+                        let Ok(next) = items.try_recv() else {
+                            out.fill(0.0);
+                            return;
+                        };
+                        current = next;
+                        position = 0;
+                    }
+                    render(&current, &mut position, out, channels);
+                    if position >= current.len() {
+                        current.clear();
+                        count.fetch_sub(1, Ordering::Release);
+                    }
+                },
+                move |err| report(&errors, err),
+                Some(Duration::from_secs(4)),
+            )
+            .map_err(|e| e.to_string())?;
+        stream.play().map_err(|e| e.to_string())?;
+        Ok(Self {
+            _stream: stream,
+            queue,
+            pending,
+        })
+    }
+
+    pub fn enqueue(&self, audio: Vec<i16>) -> bool {
+        if audio.is_empty() {
+            return false;
+        }
+        self.pending.fetch_add(1, Ordering::Release);
+        if self.queue.try_send(audio).is_err() {
+            self.pending.fetch_sub(1, Ordering::Release);
+            return false;
+        }
+        true
+    }
+
+    pub fn playing(&self) -> bool {
+        self.pending.load(Ordering::Acquire) != 0
+    }
+}
+
 pub fn play(
     device: &Device,
     samples: Vec<i16>,
@@ -191,16 +267,8 @@ pub fn play(
     let mut position = 0;
     let mut done = false;
     let (tx, rx) = bounded(1);
-    let channels = device
-        .default_output_config()
-        .map_err(|e| e.to_string())?
-        .channels()
-        .min(2);
-    let config = StreamConfig {
-        channels,
-        sample_rate: RATE,
-        buffer_size: cpal::BufferSize::Default,
-    };
+    let config = playback_config(device)?;
+    let channels = config.channels;
     let stream = device
         .build_output_stream(
             config,
@@ -296,6 +364,18 @@ mod tests {
         let (_stream, done) = play(&device, vec![0; 1600], meter.clone()).unwrap();
         done.recv_timeout(Duration::from_secs(4)).unwrap();
         meter.take_db().unwrap();
+        drop(_stream);
+        let device = cpal::default_host().default_output_device().unwrap();
+        let live = LivePlayer::open(&device, meter).unwrap();
+        assert!(!live.enqueue(vec![]));
+        assert!(live.enqueue(vec![0; 3200]));
+        assert!(live.enqueue(vec![0; 1600]));
+        assert!(live.playing());
+        let start = std::time::Instant::now();
+        while live.playing() {
+            assert!(start.elapsed() < Duration::from_secs(4));
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

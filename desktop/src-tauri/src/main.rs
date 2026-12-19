@@ -21,6 +21,7 @@ async fn start_session(
     mic: String,
     output: String,
     mode: session::Mode,
+    voice: session::VoiceRoute,
     japanese: bool,
 ) -> Result<(), String> {
     {
@@ -28,7 +29,7 @@ async fn start_session(
         if slot.is_some() {
             return Err("Audio is already running.".into());
         }
-        *slot = Some(session::Session::start(mic, output, mode, japanese)?);
+        *slot = Some(session::Session::start(mic, output, mode, japanese, voice)?);
     }
     if mode == session::Mode::Captions {
         let result = WebviewWindowBuilder::new(
