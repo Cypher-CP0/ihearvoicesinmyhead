@@ -1,7 +1,7 @@
 use crate::{
     audio::{self, Meter},
     pcm::{FRAME, RATE},
-    speech::{Engine, Event},
+    speech::{Engine, Event, VoiceModel},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -51,6 +51,7 @@ pub struct Status {
     japanese: bool,
     seconds: u32,
     speaking: bool,
+    generating: bool,
     warning: Option<String>,
     error: Option<String>,
 }
@@ -76,6 +77,7 @@ impl Shared {
         mode: Mode,
         japanese: bool,
         voice: VoiceRoute,
+        model: VoiceModel,
     ) -> Result<(), String> {
         let captions = mode == Mode::Captions;
         let destination = if captions {
@@ -84,7 +86,7 @@ impl Shared {
             None
         };
         let engine = if captions {
-            Engine::start(japanese, destination.is_some(), || self.stopped())?
+            Engine::start(japanese, destination.is_some(), model, || self.stopped())?
         } else {
             None
         };
@@ -146,6 +148,9 @@ impl Shared {
                             state.translations[source] = translation;
                             last_text[source] = Instant::now();
                         }
+                        Event::Generating { active } => {
+                            self.status.lock().unwrap().generating = active;
+                        }
                         Event::Voice { audio } => {
                             if let Some(player) = &player {
                                 let accepted = player.enqueue(audio);
@@ -162,6 +167,10 @@ impl Shared {
                 for (index, time) in last_text.iter_mut().enumerate() {
                     if time.elapsed() > Duration::from_secs(14) {
                         let mut state = self.status.lock().unwrap();
+                        if index == 0 && (state.generating || state.speaking) {
+                            *time = Instant::now();
+                            continue;
+                        }
                         state.captions[index].clear();
                         state.translations[index].clear();
                         *time = Instant::now();
@@ -196,7 +205,8 @@ impl Shared {
         }
         if mode == Mode::Translated {
             self.phase("translating");
-            let Some(replay) = Engine::translate_clip(samples, japanese, || self.stopped())? else {
+            let Some(replay) = Engine::translate_clip(samples, japanese, model, || self.stopped())?
+            else {
                 return Ok(());
             };
             samples = replay.audio;
@@ -242,6 +252,7 @@ impl Session {
         mode: Mode,
         japanese: bool,
         voice: VoiceRoute,
+        model: VoiceModel,
     ) -> Result<Self, String> {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
@@ -254,6 +265,7 @@ impl Session {
                 japanese,
                 seconds: 4,
                 speaking: false,
+                generating: false,
                 warning: None,
                 error: None,
             }),
@@ -262,7 +274,7 @@ impl Session {
         let task = thread::Builder::new()
             .name("audio-session".into())
             .spawn(move || {
-                let result = worker.run(mic, output, mode, japanese, voice);
+                let result = worker.run(mic, output, mode, japanese, voice, model);
                 let mut status = worker.status.lock().unwrap();
                 status.error = result.err();
                 status.phase = "finished";

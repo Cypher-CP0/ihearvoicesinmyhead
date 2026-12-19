@@ -45,10 +45,16 @@ def install(root, item):
                 time.sleep(2 ** attempt)
 
 
-def download(root):
+def download(root, qwen_cuda=False):
     manifest = json.loads(Path(__file__).with_name("models.json").read_text())
+    files = [
+        (repo, {"revision": meta["revision"], "files": {name: checksum}})
+        for repo, meta in manifest.items()
+        for name, checksum in meta["files"].items()
+        if qwen_cuda or not name.startswith("cuda_fp32/")
+    ]
     with ThreadPoolExecutor(max_workers=3) as pool:
-        list(pool.map(lambda item: install(root, item), manifest.items()))
+        list(pool.map(lambda item: install(root, item), files))
 
 
 if __name__ == "__main__":

@@ -50,6 +50,7 @@ function Captions() {
   const [error, setError] = useState("");
   const [listening, setListening] = useState(false);
   const [speaking, setSpeaking] = useState(false);
+  const [generating, setGenerating] = useState(false);
   const [warning, setWarning] = useState("");
   const close = () => window.__TAURI__?.window.getCurrentWindow().close();
   useEffect(() => {
@@ -64,6 +65,7 @@ function Captions() {
         const status = await invoke<{
           phase: string;
           speaking: boolean;
+          generating: boolean;
           warning: string | null;
           captions: string[];
           translations: string[];
@@ -73,6 +75,7 @@ function Captions() {
         if (!status || status.phase === "finished") return;
         setListening(status.phase === "listening");
         setSpeaking(status.speaking);
+        setGenerating(status.generating);
         setWarning(status.warning || "");
         setLines(status.captions);
         setTranslations(status.translations);
@@ -97,7 +100,9 @@ function Captions() {
           (listening
             ? speaking
               ? "Speaking your translation…"
-              : "Live translation   ·   English ↔ 日本語"
+              : generating
+                ? "Generating translated speech…"
+                : "Live translation   ·   English ↔ 日本語"
             : "Loading speech and translation models…")}
         <button onClick={close} aria-label="Stop translation">
           <X size={18} />
@@ -228,6 +233,7 @@ type Status = {
   levels: Levels;
   seconds: number;
   speaking: boolean;
+  generating: boolean;
   warning: string | null;
   captions: string[];
   translations: string[];
@@ -237,6 +243,7 @@ const starting: Status = {
   levels: silent,
   seconds: 4,
   speaking: false,
+  generating: false,
   warning: null,
   captions: [],
   translations: [],
@@ -249,6 +256,9 @@ function App() {
   });
   const [mic, setMic] = useState("");
   const [output, setOutput] = useState("");
+  const [model, setModel] = useState(
+    localStorage.getItem("voiceModel") === "openvoice" ? "openvoice" : "qwen",
+  );
   const [route, setRoute] = useState("preview");
   const separate = route !== "preview" && route !== "off";
   const destinationMissing =
@@ -356,6 +366,7 @@ function App() {
         output,
         japanese,
         mode: target,
+        model: target === "captions" && route === "off" ? "openvoice" : model,
         voice:
           target !== "captions"
             ? { kind: "off" }
@@ -375,7 +386,9 @@ function App() {
   const ready = !!mic && !!output && !busy;
   const guidance =
     route === "preview"
-      ? "Use headphones. Your translated voice plays after each pause."
+      ? model === "qwen"
+        ? "Use headphones. Speak one clear sentence and allow time for Qwen to generate audio."
+        : "Use headphones. Your translated voice plays after each pause."
       : route === "off"
         ? "Live captions only. The mic test still plays a voice preview."
         : "For calls, choose a virtual cable here and its paired microphone in the meeting app.";
@@ -392,7 +405,9 @@ function App() {
         translating:
           "Translating into " +
           targetLanguage +
-          " and preparing the voice locally…",
+          (model === "qwen"
+            ? " and generating speech with Qwen3-TTS…"
+            : " and preparing the voice locally…"),
         playing:
           mode === "translated"
             ? "Playing the " + targetLanguage + " translation…"
@@ -403,9 +418,12 @@ function App() {
             ? separate
               ? "Sending translated speech to the selected output only…"
               : "Playing your translation. Incoming captions pause during preview."
-            : route === "off"
-              ? "Listening to both sources. Captions only."
-              : "Listening to both sources. Pause to hear your translated voice."),
+            : status.generating
+              ? "Generating translated speech with " +
+                (model === "qwen" ? "Qwen3-TTS…" : "OpenVoice…")
+              : route === "off"
+                ? "Listening to both sources. Captions only."
+                : "Listening to both sources. Pause to hear your translated voice."),
         finished: "Finishing…",
       }[status.phase];
   const replay =
@@ -482,42 +500,61 @@ function App() {
           db={levels[1]}
         />
         <section className="row voice-row">
-          <label htmlFor="live-voice">
+          <label htmlFor="voice-model">
             <Waveform size={21} />
-            My live voice
+            Voice model
           </label>
-          <div className="select">
-            <select
-              id="live-voice"
-              disabled={locked}
-              value={route}
-              onChange={(e) => {
-                setRoute(e.target.value);
-                setMessage("");
-                setResult(null);
-                setError("");
-              }}
-            >
-              <option value="preview">
-                Preview in {targetLanguage} on meeting playback
-              </option>
-              <option value="off">Captions only</option>
-              {destinationMissing && (
-                <option value={route} disabled>
-                  Choose a separate output
-                </option>
-              )}
-              <optgroup label="Send translated voice only to">
-                {devices.outputs
-                  .filter((d) => d.id !== output)
-                  .map((d) => (
-                    <option key={d.id} value={d.id}>
-                      Only to {d.name}
-                    </option>
-                  ))}
-              </optgroup>
-            </select>
-            <CaretDown size={15} />
+          <div className="voice-options">
+            <div className="select">
+              <select
+                id="voice-model"
+                disabled={locked}
+                value={model}
+                onChange={(e) => {
+                  setModel(e.target.value);
+                  localStorage.setItem("voiceModel", e.target.value);
+                  setMessage("");
+                  setError("");
+                  setResult(null);
+                }}
+              >
+                <option value="qwen">Qwen3-TTS</option>
+                <option value="openvoice">OpenVoice</option>
+              </select>
+              <CaretDown size={15} />
+            </div>
+            <div className="select">
+              <select
+                id="live-voice"
+                aria-label="My live voice"
+                disabled={locked}
+                value={route}
+                onChange={(e) => {
+                  setRoute(e.target.value);
+                  setMessage("");
+                  setResult(null);
+                  setError("");
+                }}
+              >
+                <option value="preview">Preview in {targetLanguage}</option>
+                <option value="off">Captions only</option>
+                {destinationMissing && (
+                  <option value={route} disabled>
+                    Choose a separate output
+                  </option>
+                )}
+                <optgroup label="Send translated voice only to">
+                  {devices.outputs
+                    .filter((d) => d.id !== output)
+                    .map((d) => (
+                      <option key={d.id} value={d.id}>
+                        Only to {d.name}
+                      </option>
+                    ))}
+                </optgroup>
+              </select>
+              <CaretDown size={15} />
+            </div>
           </div>
         </section>
       </div>

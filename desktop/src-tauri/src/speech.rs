@@ -15,6 +15,9 @@ use std::{
 #[serde(tag = "event", rename_all = "lowercase")]
 pub enum Event {
     Ready,
+    Generating {
+        active: bool,
+    },
     Caption {
         source: usize,
         text: String,
@@ -61,6 +64,13 @@ fn assets() -> Result<PathBuf, String> {
 
 const STOPPED: &str =
     "The local speech engine stopped. Check the speech installation and restart subtitles.";
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VoiceModel {
+    Qwen,
+    OpenVoice,
+}
+
 enum WorkerMode {
     Live,
     Captions,
@@ -77,6 +87,7 @@ impl Engine {
     pub fn start(
         japanese: bool,
         speak: bool,
+        model: VoiceModel,
         stopped: impl Fn() -> bool,
     ) -> Result<Option<Self>, String> {
         let mode = if speak {
@@ -84,23 +95,26 @@ impl Engine {
         } else {
             WorkerMode::Captions
         };
-        Self::launch(&assets()?, japanese, mode, stopped)
+        Self::launch(&assets()?, japanese, mode, model, stopped)
     }
     pub fn translate_clip(
         clip: Vec<i16>,
         japanese: bool,
+        model: VoiceModel,
         stopped: impl Fn() -> bool,
     ) -> Result<Option<Replay>, String> {
-        Self::replay(&assets()?, clip, japanese, stopped)
+        Self::replay(&assets()?, clip, japanese, model, stopped)
     }
 
     fn replay(
         folder: &Path,
         clip: Vec<i16>,
         japanese: bool,
+        model: VoiceModel,
         stopped: impl Fn() -> bool,
     ) -> Result<Option<Replay>, String> {
-        let Some(engine) = Self::launch(folder, japanese, WorkerMode::Replay(clip), &stopped)?
+        let Some(engine) =
+            Self::launch(folder, japanese, WorkerMode::Replay(clip), model, &stopped)?
         else {
             return Ok(None);
         };
@@ -124,16 +138,31 @@ impl Engine {
         folder: &Path,
         japanese: bool,
         mode: WorkerMode,
+        model: VoiceModel,
         stopped: impl Fn() -> bool,
     ) -> Result<Option<Self>, String> {
         let mut process = Command::new(folder.join(r"engine\Scripts\python.exe"))
-            .args(["-I", "-B", "-u", "-c", include_str!("../../engine.py")])
+            .args([
+                "-I",
+                "-B",
+                "-u",
+                "-c",
+                concat!(
+                    include_str!("../../qwen_voice.py"),
+                    "\n",
+                    include_str!("../../engine.py")
+                ),
+            ])
             .arg(folder)
             .arg(if japanese { "ja" } else { "en" })
             .arg(match &mode {
                 WorkerMode::Replay(_) => "replay",
                 WorkerMode::Live => "live",
                 WorkerMode::Captions => "captions",
+            })
+            .arg(match model {
+                VoiceModel::Qwen => "qwen",
+                VoiceModel::OpenVoice => "openvoice",
             })
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -233,7 +262,7 @@ mod tests {
             .map(|b| i16::from_le_bytes([b[0], b[1]]))
             .collect();
         clip.resize(4 * crate::pcm::RATE as usize, 0);
-        let ja = Engine::replay(&root, clip.clone(), false, || false)
+        let ja = Engine::replay(&root, clip.clone(), false, VoiceModel::OpenVoice, || false)
             .unwrap()
             .unwrap();
         assert_ne!(ja.audio, clip);
@@ -243,14 +272,37 @@ mod tests {
                 .any(|c| matches!(c,'ぁ'..='ヿ'|'一'..='鿿'))
         );
         assert!(ja.audio.iter().any(|s| s.unsigned_abs() > 100));
-        let en = Engine::replay(&root, ja.audio, true, || false)
+        let en = Engine::replay(&root, ja.audio, true, VoiceModel::OpenVoice, || false)
             .unwrap()
             .unwrap();
         assert!(en.text.chars().any(|c| matches!(c,'ぁ'..='ヿ'|'一'..='鿿')));
         assert!(en.translation.chars().any(|c| c.is_ascii_alphabetic()));
         assert!(en.audio.iter().any(|s| s.unsigned_abs() > 100));
-        let silence = Engine::replay(&root, vec![0; 64000], false, || false).unwrap_err();
+        let silence = Engine::replay(&root, vec![0; 64000], false, VoiceModel::OpenVoice, || {
+            false
+        })
+        .unwrap_err();
         assert!(silence.contains("No speech detected"));
+    }
+
+    #[test]
+    #[ignore = "requires Qwen3-TTS and a short English mic sample"]
+    fn qwen_replay() {
+        let root = std::env::var_os("RELAY_TEST_MODELS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| assets().unwrap());
+        let raw = std::fs::read(std::env::var("RELAY_TEST_PCM").unwrap()).unwrap();
+        let mut clip: Vec<_> = raw
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        clip.resize(4 * crate::pcm::RATE as usize, 0);
+        let result = Engine::replay(&root, clip.clone(), false, VoiceModel::Qwen, || false)
+            .unwrap()
+            .unwrap();
+        assert!(!result.translation.is_empty());
+        assert_ne!(result.audio, clip);
+        assert!(result.audio.iter().any(|s| s.unsigned_abs() > 100));
     }
 
     #[test]
@@ -259,9 +311,15 @@ mod tests {
         let root = std::env::var_os("RELAY_TEST_MODELS")
             .map(PathBuf::from)
             .unwrap_or_else(|| assets().unwrap());
-        let engine = Engine::launch(&root, false, WorkerMode::Live, || false)
-            .unwrap()
-            .unwrap();
+        let engine = Engine::launch(
+            &root,
+            false,
+            WorkerMode::Live,
+            VoiceModel::OpenVoice,
+            || false,
+        )
+        .unwrap()
+        .unwrap();
         let raw = std::fs::read(std::env::var("RELAY_TEST_PCM").unwrap()).unwrap();
         let mut samples = vec![0; 8000];
         samples.extend(

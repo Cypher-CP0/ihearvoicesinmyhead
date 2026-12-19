@@ -165,6 +165,14 @@ h2 {
   gap: 10px;
   padding: 15px 0 10px;
 }
+.voice-options {
+  display: grid;
+  grid-template-columns: minmax(130px, 0.7fr) minmax(0, 1.3fr);
+  gap: 8px;
+}
+.voice-options .select {
+  min-width: 0;
+}
 .row.voice-row {
   padding-block: 12px;
 }

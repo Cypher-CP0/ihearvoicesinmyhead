@@ -36,5 +36,27 @@
       "fp16/ref_encoder.onnx": "50742432520f98aabe70148674109fbe66a33f3a73fa5cd014edd600830b6321",
       "fp16/converter.onnx": "22a79ab872d1fd3b9da5853f7725b97fddac1a6eee18f8478ea5d010973fa4c3"
     }
+  },
+  "onnx-community/Qwen3-TTS-12Hz-0.6B-Base": {
+    "revision": "2b18c0a044a190e35f1a907779aa51cda0fb1fff",
+    "files": {
+      "cuda_fp32/code_predictor.onnx": "799bed308d9faa3fd6b7115f57432505db6600c86b42cf8cae58e6798e36f746",
+      "cpu_int4/code_predictor.onnx": "e502507963ccd95e924e37a2c1e53ff7c22543d61cbe5c35d4532be6e40ec914",
+      "cpu_int4/codec_embed.onnx": "54ea7a1ab81ffc96a886044dafa3b9cc4475b284f15be310e7a7007e15f61145",
+      "cpu_int4/residual_embed.onnx": "90ff11a5e061731099b29609310be4dece8f44bf28d53d2d1a62d704abd2b205",
+      "cpu_int4/speaker_encoder.onnx": "6f1729bc072f7ecd0beb7b408162bb5fcf6374a4df3e2ab803d94ccf6497decc",
+      "cpu_int4/talker_cache.onnx": "861689fb1778f480137b647ad7550e6316136918f6f98e1799e141a42b62c82b",
+      "cpu_int4/text_embed.onnx": "530243e68ca8a723d0bf6705497f4b435c9875844d0488ccd67f571d10277705",
+      "cpu_int4/tok_decoder.onnx": "8ec10051735029f6e08b04834128c9108428885c39384f443e49a6790ccb129f",
+      "cpu_int4/tok_encoder.onnx": "4a335eaf525ceef17b457f82704d3bc835d4cb15f42fc6f5908f2e860d3da400"
+    }
+  },
+  "Qwen/Qwen3-TTS-12Hz-0.6B-Base": {
+    "revision": "5d83992436eae1d760afd27aff78a71d676296fc",
+    "files": {
+      "config.json": "4e923f500f5c3eeb78d44072e7049b28817c2e04",
+      "merges.txt": "20024bfe7c83998e9aeaf98a0cd6a2ce6306c2f0",
+      "vocab.json": "4783fe10ac3adce15ac8f358ef5462739852c569"
+    }
   }
 }

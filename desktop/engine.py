@@ -12,6 +12,15 @@ from pathlib import Path
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
+# A separate GPU runtime keeps OpenVoice and captions on their existing installation.
+if __name__ == "__main__" and sys.argv[4:5] == ["qwen"]:
+    gpu = Path(sys.prefix).parent / "qwen-cuda"
+    if (gpu / "onnxruntime").is_dir():
+        sys.path.insert(0, str(gpu))
+        dirs = [Path(sys.prefix) / "Lib/site-packages/nvidia/cublas/bin",
+                *(gpu / "nvidia").glob("*/bin")]
+        os.environ["PATH"] = os.pathsep.join(map(str, dirs)) + os.pathsep + os.environ.get("PATH", "")
+
 import ctranslate2
 import numpy as np
 import sentencepiece as spm
@@ -160,14 +169,17 @@ def capture(segments, pending):
         pending.put(None)
 
 
-def main(folder, language, speak=True):
+def main(folder, language, speak=True, model="openvoice"):
     pipeline = Pipeline(folder)
     languages = [language, "ja" if language == "en" else "en"]
     segments = [Segmenter(), Segmenter()]
     pending = queue.Queue(maxsize=5)
-    voices = queue.Queue(maxsize=2) if speak else None
+    voices = queue.Queue(maxsize=1 if model == "qwen" else 2) if speak else None
+    voice_thread = None
     if speak:
-        threading.Thread(target=voice_worker, args=(voices, folder, language), daemon=True).start()
+        voice_thread = threading.Thread(target=voice_worker, args=(voices, folder, language, model),
+                                        daemon=True)
+        voice_thread.start()
     emit(event="ready", device=pipeline.asr.model.device)
     threading.Thread(target=capture, args=(segments, pending), daemon=True).start()
     while (item := pending.get()) is not None:
@@ -180,9 +192,9 @@ def main(folder, language, speak=True):
         if translation:
             emit(event="caption", source=source, text=text, translation=translation)
             # Only the wearer's mic can drive outgoing speech or update their voice.
-            if source == 0 and voices is not None:
+            if source == 0 and voice_thread is not None and voice_thread.is_alive():
                 try:
-                    voices.put_nowait((translation, audio))
+                    voices.put_nowait((translation, audio, text))
                 except queue.Full:
                     emit(event="warning", message="Voice busy. Skipped one phrase. Pause between sentences.")
 
@@ -281,24 +293,60 @@ class VoiceMatch:
         return (audio * (19000 / peak)).astype(np.int16)
 
 
-def voice_worker(jobs, folder, language):
-    # Synthesis runs independently of recognition. Don't block captions on speech.
-    voice = None
+def load_voice(folder, language, model):
+    if model == "qwen":
+        # Windows embeds both Python modules in its executable.
+        if "QwenVoice" in globals():
+            return QwenVoice(folder)
+        import runpy
+        module = runpy.run_path(str(Path(__file__).with_name("qwen_voice.py")))
+        return module["QwenVoice"](folder)
+    if language == "ja":
+        import pythoncom
+        pythoncom.CoInitialize()
+    return VoiceMatch(folder)
+
+
+def synthesize(voice, model, language, translation, audio, text):
+    if model != "qwen":
+        return voice.speak(language, translation, audio)
+    wav = resample(audio, RATE, 24000)
+    wav *= min(15.0, 0.8 / max(float(np.abs(wav).max()), 1e-5))
+    speech = voice.generate(language, translation, wav, text)
+    output = resample(speech, 24000, RATE)
+    peak = np.abs(output).max()
+    if not np.isfinite(peak) or peak < 1e-5:
+        raise ValueError("Invalid Qwen audio")
+    # Some prompts introduce a long pause before the first word. Keep a small
+    # margin around speech so quiet initial consonants and endings survive.
+    voiced = np.flatnonzero(np.abs(output) >= peak * 0.01)
+    start = max(0, voiced[0] - RATE // 10)
+    end = voiced[-1] + RATE // 6
+    return (output[start:end] * (19000 / peak)).astype(np.int16)
+
+
+def voice_worker(jobs, folder, language, model):
+    # Start warming the voice while the first phrase is being captured.
+    try:
+        voice = load_voice(folder, language, model)
+    except Exception:
+        logging.exception("Loading voice model failed")
+        emit(event="warning", message="Voice unavailable. Run setup_speech.py or switch models.")
+        return
     while True:
-        translation, audio = jobs.get()
+        translation, audio, text = jobs.get()
         try:
-            if voice is None:
-                if language == "ja":
-                    import pythoncom
-                    pythoncom.CoInitialize()
-                voice = VoiceMatch(folder)
-            samples = voice.speak(language, translation, audio)
+            emit(event="generating", active=True)
+            samples = synthesize(voice, model, language, translation, audio, text)
             emit(event="voice", audio=samples.tolist())
         except Exception:
-            emit(event="warning", message="Voice matching failed. Check voice setup or use captions only.")
+            logging.exception("Voice inference error")
+            emit(event="warning", message="Voice generation failed. Try a short, clear sentence.")
+        finally:
+            emit(event="generating", active=False)
 
 
-def replay(folder, language):
+def replay(folder, language, model):
     emit(event="ready")
     clip = np.frombuffer(sys.stdin.buffer.read(), dtype="<i2").astype(np.float32) / 32768
     spans = get_speech_timestamps(clip, VadOptions(min_speech_duration_ms=150))
@@ -312,7 +360,8 @@ def replay(folder, language):
         emit(event="error", message="Could not translate the clip. Check ‘I speak’ and try again.")
         return
     try:
-        samples = VoiceMatch(folder).speak(language, translation, audio)
+        voice = load_voice(folder, language, model)
+        samples = synthesize(voice, model, language, translation, audio, text)
     except Exception:
         emit(event="error", message="Voice matching failed. Run setup_speech.py and check the voice files.")
         return
@@ -321,10 +370,12 @@ def replay(folder, language):
 
 if __name__ == "__main__":
     try:
-        if sys.argv[3:] == ["replay"]:
-            replay(Path(sys.argv[1]), sys.argv[2])
+        mode = sys.argv[3] if len(sys.argv) > 3 else "live"
+        model = sys.argv[4] if len(sys.argv) > 4 else "openvoice"
+        if mode == "replay":
+            replay(Path(sys.argv[1]), sys.argv[2], model)
         else:
-            main(Path(sys.argv[1]), sys.argv[2], speak=sys.argv[3:] != ["captions"])
+            main(Path(sys.argv[1]), sys.argv[2], mode != "captions", model)
     except Exception as exc:
         emit(event="error", message=f"Local model error ({type(exc).__name__}). Check the speech files.")
         raise

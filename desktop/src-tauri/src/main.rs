@@ -23,13 +23,16 @@ async fn start_session(
     mode: session::Mode,
     voice: session::VoiceRoute,
     japanese: bool,
+    model: speech::VoiceModel,
 ) -> Result<(), String> {
     {
         let mut slot = active.lock().map_err(|_| "Restart Relay to reset audio.")?;
         if slot.is_some() {
             return Err("Audio is already running.".into());
         }
-        *slot = Some(session::Session::start(mic, output, mode, japanese, voice)?);
+        *slot = Some(session::Session::start(
+            mic, output, mode, japanese, voice, model,
+        )?);
     }
     if mode == session::Mode::Captions {
         let result = WebviewWindowBuilder::new(
