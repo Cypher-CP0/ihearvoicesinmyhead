@@ -408,3 +408,127 @@ aside button {
   font-size: 20px;
   line-height: 1.35;
 }
+.mode-row,
+.modes,
+.call-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.modes {
+  padding: 4px;
+  gap: 3px;
+  border-radius: 12px;
+  background: #e2ece8;
+}
+.modes button,
+.check {
+  font-size: 13px;
+  padding: 8px 14px;
+  border-radius: 8px;
+  color: #425f57;
+}
+.modes button[aria-pressed="true"] {
+  background: #fff;
+  color: #11533f;
+  box-shadow: 0 1px 4px #1738311a;
+}
+.modes button {
+  transition: none;
+}
+.modes button:disabled {
+  opacity: 1;
+}
+.call {
+  margin-top: 12px;
+  border: 1px solid #bcded0;
+  border-radius: 14px;
+  background: #eaf5ef;
+  padding: 10px 18px 14px;
+  color: #174937;
+}
+.call-head h2 {
+  font-size: 16px;
+}
+.call-head span,
+.call-devices span {
+  font-size: 12px;
+  color: #42665b;
+}
+.check {
+  background: #fff;
+  color: #10624b;
+  padding: 6px 12px;
+  border: 1px solid #bad9cd;
+  gap: 6px;
+}
+.call-devices {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 16px;
+  margin-top: 6px;
+}
+.call-devices strong {
+  font-size: 14px;
+  display: block;
+  font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.meeting h1 {
+  margin: 14px 0;
+}
+.meeting .subhead {
+  margin: 10px 0 5px;
+}
+.meeting .row {
+  padding-block: 9px 6px;
+}
+.meeting .hint,
+.meeting [role="alert"] {
+  margin-top: 10px;
+}
+.meeting footer {
+  margin: 14px 0 10px;
+}
+@media (max-height: 690px) {
+  .meeting .brand,
+  .meeting aside {
+    display: none;
+  }
+  .meeting h1 {
+    font-size: 25px;
+    margin: 6px 0;
+  }
+  .meeting .row {
+    padding-block: 5px 2px;
+  }
+  .meeting .call {
+    padding: 6px 14px 9px;
+    margin-top: 8px;
+  }
+  .meeting {
+    padding-block: 6px;
+  }
+  .meeting footer {
+    margin: 9px 0 0;
+  }
+  .meeting footer button {
+    height: 44px;
+  }
+  .meeting .call-devices {
+    margin-top: 1px;
+  }
+}
+@media (max-width: 640px) {
+  .mode-row h1 {
+    font-size: 24px;
+  }
+  .modes button {
+    padding-inline: 10px;
+  }
+  .call-devices strong {
+    font-size: 13px;
+  }
+}

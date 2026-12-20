@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 mod audio;
+mod meeting;
 mod pcm;
 mod session;
 mod speech;

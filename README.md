@@ -14,21 +14,26 @@ For Qwen, start with a clear three-second sentence in a quiet room. The first sp
 
 ## Send only the translated voice into a meeting
 
-Use a separate virtual audio device such as [VB-CABLE](https://vb-audio.com/Cable/). The driver is separate from Relay and requires Windows installation. Inform participants that your voice is translated and synthesized. Use only your own mic as a voice reference.
+Install [VB-CABLE for Windows](https://vb-audio.com/Cable/) separately and follow the vendor’s restart instructions. Keep your physical headphones and mic as the Windows defaults. Inform participants that your voice is translated and synthesized. Use only your own mic as a voice reference.
+
+1. Choose **Meeting** in Relay. Select your physical microphone, your headphones, and your language. Relay finds the standard cable pair automatically and excludes the 16-channel endpoint.
+2. Before joining, select **Check cable**. Relay plays two brief tones into CABLE Input and verifies them on CABLE Output. The tones are audible to any app already listening to that virtual microphone. **Test mic** is a separate local preview.
+3. Select **Start meeting mode**, wait for the overlay to show live captions, then choose these devices explicitly in your meeting app.
 
 | Setting | Device |
 | --- | --- |
 | Relay microphone | Your physical mic |
 | Relay meeting playback | Your headphones |
-| Relay output beside **Voice model** | **Only to CABLE Input** |
-| Meeting app microphone | **CABLE Output** |
-| Meeting app speakers | Your headphones |
+| Relay translated speech | CABLE Input, selected automatically |
+| Meet, Zoom or Teams microphone | **CABLE Output (VB-Audio Virtual Cable)** |
+| Meet, Zoom or Teams speakers | The same headphones selected in Relay |
 
-Start live translation. Relay sends translated mic phrases only to the cable. Leave Windows monitoring for the cable off. Test the meeting app microphone meter before joining. Incoming audio stays on your headphones and receives captions. The separate output keeps incoming recognition active during speech. A missing destination must be reselected and is never automatically redirected to headphones. Check this setting each time you open Relay, which starts in preview mode.
+4. In the meeting lobby, say a short phrase. Check both Relay’s **Virtual mic** meter and the meeting app’s input meter. The Relay meter confirms audio at the Windows recording endpoint. Only the meeting app knows whether it selected that endpoint. Leave Windows monitoring for the cable off.
+5. Incoming audio stays on your headphones with translated captions. Only translated microphone speech goes to the cable. Stop translation when the call ends. Each launch starts in local preview. If you unplug a device, stop, refresh and check the route again.
 
 Relay processes both audio sources locally. A meeting app using the cable will transmit the translated audio to other participants. Relay saves no recordings, voice profiles or transcripts. Windows loopback includes every app on the chosen output. Use headphones, and remember that muting a meeting app does not mute Relay's separate microphone input.
 
-If captions look wrong, compare the smaller original line with what was spoken. Check the source language and device first. A quiet room helps. Very short sounds may be ignored. For long, continuous speech, Relay looks for a breath after four seconds and splits at eight seconds at most. Use short natural phrases for the best context.
+If captions look wrong, compare the smaller original line with what was spoken. Check the source language and device first. A quiet room helps. Very short sounds may be ignored. For long, continuous speech, Relay looks for a breath after three seconds and splits at eight seconds at most. Use short natural phrases for the best context.
 
 ## Build and run
 
@@ -80,3 +85,5 @@ The `translate_speech` integration test passes a short English speech sample thr
 The `qwen_replay` and `qwen_live` integration tests use the same input to check for translated text and non-silent speech. The live test checks that captions precede audio, waits for generation to finish and prints the audio chunk count.
 
 The optional `translated_replay` test uses the same environment variables and an English sentence that fits in four seconds. It sends synthesized Japanese back through the worker to generate English speech, checks the two audio results, and verifies that silent input is rejected. It does not open the microphone or play sound.
+
+Run `windows_cable` and `qwen_meeting` only **outside calls** with VB-CABLE installed. Both are ignored by default and send audio to the virtual mic. The first checks the tone sequence. The second uses the same models and PCM input as `qwen_live`, sends translated speech through the cable, then verifies incoming captioning without synthesized echo. These checks do not join a meeting.

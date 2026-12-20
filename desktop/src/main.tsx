@@ -14,7 +14,13 @@ import { WaveformIcon as Waveform } from "@phosphor-icons/react/dist/csr/Wavefor
 import { XIcon as X } from "@phosphor-icons/react/dist/csr/X";
 import "./style.css";
 
-type Device = { id: string; name: string; default: boolean };
+type Device = {
+  id: string;
+  name: string;
+  default: boolean;
+  cable: boolean;
+  standard: boolean;
+};
 type Devices = { microphones: Device[]; outputs: Device[] };
 type Levels = [number, number];
 
@@ -48,6 +54,7 @@ function Captions() {
   const [translations, setTranslations] = useState(["", ""]);
   const [japanese, setJapanese] = useState(false);
   const [error, setError] = useState("");
+  const [meeting, setMeeting] = useState(false);
   const [listening, setListening] = useState(false);
   const [speaking, setSpeaking] = useState(false);
   const [generating, setGenerating] = useState(false);
@@ -64,6 +71,7 @@ function Captions() {
       try {
         const status = await invoke<{
           phase: string;
+          cable_db: number | null;
           speaking: boolean;
           generating: boolean;
           warning: string | null;
@@ -73,6 +81,7 @@ function Captions() {
         } | null>("read_captions");
         if (closed) return;
         if (!status || status.phase === "finished") return;
+        setMeeting(status.cable_db != null);
         setListening(status.phase === "listening");
         setSpeaking(status.speaking);
         setGenerating(status.generating);
@@ -99,10 +108,14 @@ function Captions() {
         {warning ||
           (listening
             ? speaking
-              ? "Speaking your translation…"
+              ? meeting
+                ? "Sending translation to CABLE Output…"
+                : "Speaking your translation…"
               : generating
                 ? "Generating translated speech…"
-                : "Live translation   ·   English ↔ 日本語"
+                : meeting
+                  ? "Meeting mode   ·   CABLE Output   ·   English ↔ 日本語"
+                  : "Live translation   ·   English ↔ 日本語"
             : "Loading speech and translation models…")}
         <button onClick={close} aria-label="Stop translation">
           <X size={18} />
@@ -221,7 +234,7 @@ function DeviceRow({
   );
 }
 
-type Mode = "translated" | "original" | "captions";
+type Mode = "cable" | "translated" | "original" | "captions";
 type Status = {
   phase:
     | "loading"
@@ -231,6 +244,7 @@ type Status = {
     | "listening"
     | "finished";
   levels: Levels;
+  cable_db: number | null;
   seconds: number;
   speaking: boolean;
   generating: boolean;
@@ -241,6 +255,7 @@ type Status = {
 const starting: Status = {
   phase: "loading",
   levels: silent,
+  cable_db: null,
   seconds: 4,
   speaking: false,
   generating: false,
@@ -260,10 +275,17 @@ function App() {
     localStorage.getItem("voiceModel") === "openvoice" ? "openvoice" : "qwen",
   );
   const [route, setRoute] = useState("preview");
-  const separate = route !== "preview" && route !== "off";
+  const [verified, setVerified] = useState(false);
+  const meeting = route === "meeting";
+  const microphones = devices.microphones.filter((d) => !d.cable);
+  const outputs = devices.outputs.filter((d) => !d.cable);
+  const send = devices.outputs.find((d) => d.standard);
+  const receive = devices.microphones.find((d) => d.standard);
+  const playback = outputs.find((d) => d.id === output);
+  const cableDefault = devices.outputs.some((d) => d.cable && d.default);
+  const separate = !meeting && route !== "preview" && route !== "off";
   const destinationMissing =
-    separate &&
-    (route === output || !devices.outputs.some((d) => d.id === route));
+    separate && (route === output || !outputs.some((d) => d.id === route));
   const [japanese, setJapanese] = useState(
     localStorage.getItem("speak") === "ja",
   );
@@ -280,6 +302,7 @@ function App() {
 
   async function refresh() {
     setBusy(true);
+    setVerified(false);
     setError("");
     setMessage("");
     setResult(null);
@@ -293,9 +316,22 @@ function App() {
           list[0]
         )?.id ?? "";
       setDevices(found);
-      setMic(choose(found.microphones, mic));
-      setOutput(choose(found.outputs, output));
-      if (!found.microphones.length || !found.outputs.length)
+      setMic(
+        choose(
+          found.microphones.filter((d) => !d.cable),
+          mic,
+        ),
+      );
+      setOutput(
+        choose(
+          found.outputs.filter((d) => !d.cable),
+          output,
+        ),
+      );
+      if (
+        !found.microphones.some((d) => !d.cable) ||
+        !found.outputs.some((d) => !d.cable)
+      )
         setError("Connect a microphone and a playback device, then refresh.");
     } catch (e) {
       setError(String(e));
@@ -328,6 +364,12 @@ function App() {
         const next = await invoke<Status | null>("read_status");
         if (closed) return;
         if (!next || next.phase === "finished") {
+          if (next && mode === "cable") {
+            setVerified(true);
+            setMessage(
+              "Cable verified. Select CABLE Output as the microphone in your call.",
+            );
+          }
           if (next && mode === "translated") {
             setResult(next);
             setMessage(targetLanguage + " replay finished.");
@@ -360,15 +402,20 @@ function App() {
     setMessage("");
     setResult(null);
     setStatus(starting);
+    if (target === "cable") setVerified(false);
     try {
+      const useCable = meeting && (target === "captions" || target === "cable");
+      if (useCable && (!send || !receive))
+        throw "Refresh to find both ends of VB-CABLE.";
       await invoke("start_session", {
         mic,
         output,
         japanese,
         mode: target,
         model: target === "captions" && route === "off" ? "openvoice" : model,
-        voice:
-          target !== "captions"
+        voice: useCable
+          ? { kind: "meeting", device: send!.id, microphone: receive!.id }
+          : target !== "captions"
             ? { kind: "off" }
             : separate
               ? { kind: "output", device: route }
@@ -384,20 +431,24 @@ function App() {
 
   const levels = status.levels;
   const ready = !!mic && !!output && !busy;
-  const guidance =
-    route === "preview"
+  const guidance = meeting
+    ? "Check the cable before joining. The test plays two tones into the virtual mic."
+    : route === "preview"
       ? model === "qwen"
         ? "Use headphones. Speak one clear sentence and allow time for Qwen to generate audio."
         : "Use headphones. Your translated voice plays after each pause."
       : route === "off"
         ? "Live captions only. The mic test still plays a voice preview."
-        : "For calls, choose a virtual cable here and its paired microphone in the meeting app.";
+        : "Custom output sends translated speech to the selected device only.";
   const hint = !mode
     ? message || guidance
     : {
-        loading: testing
-          ? "Opening your microphone…"
-          : "Loading English and Japanese speech and translation models…",
+        loading:
+          mode === "cable"
+            ? "Checking the signal from CABLE Input to CABLE Output…"
+            : testing
+              ? "Opening your microphone…"
+              : "Loading English and Japanese speech and translation models…",
         recording:
           "Speak now. Recording for " +
           status.seconds +
@@ -415,15 +466,19 @@ function App() {
         listening:
           status.warning ||
           (status.speaking
-            ? separate
-              ? "Sending translated speech to the selected output only…"
-              : "Playing your translation. Incoming captions pause during preview."
+            ? meeting
+              ? "Sending your translation to the meeting microphone…"
+              : separate
+                ? "Sending translated speech to the selected output only…"
+                : "Playing your translation. Incoming captions pause during preview."
             : status.generating
               ? "Generating translated speech with " +
                 (model === "qwen" ? "Qwen3-TTS…" : "OpenVoice…")
               : route === "off"
                 ? "Listening to both sources. Captions only."
-                : "Listening to both sources. Pause to hear your translated voice."),
+                : meeting
+                  ? "Live · Your translated voice goes only to CABLE Output."
+                  : "Listening to both sources. Pause to hear your translated voice."),
         finished: "Finishing…",
       }[status.phase];
   const replay =
@@ -435,17 +490,49 @@ function App() {
     setJapanese(!japanese);
   }
 
+  function changeRoute(value: string) {
+    setRoute(value);
+    setMessage("");
+    setResult(null);
+    setError("");
+  }
+  const checking = mode === "cable";
+  const missingCable = meeting && (!send || !receive);
+  const blocked =
+    destinationMissing || missingCable || (meeting && cableDefault);
   return (
-    <main className="setup">
+    <main className={meeting ? "setup meeting" : "setup"}>
       <header className="brand">
         <Waveform weight="bold" size={28} />
         Relay
         <span>
           <ShieldCheck size={17} />
-          Local audio only
+          Local processing
         </span>
       </header>
-      <h1>Meeting setup</h1>
+      <div className="mode-row">
+        <h1>Meeting setup</h1>
+        <div
+          className="modes"
+          role="group"
+          aria-label="Translation destination"
+        >
+          <button
+            disabled={locked}
+            aria-pressed={route === "preview"}
+            onClick={() => changeRoute("preview")}
+          >
+            Local preview
+          </button>
+          <button
+            disabled={locked}
+            aria-pressed={meeting}
+            onClick={() => changeRoute("meeting")}
+          >
+            Meeting
+          </button>
+        </div>
+      </div>
       <div className="languages">
         {["I speak", "They speak"].map((label, i) => (
           <label key={label}>
@@ -484,7 +571,7 @@ function App() {
       <div className="sources">
         <DeviceRow
           mic
-          options={devices.microphones}
+          options={microphones}
           value={mic}
           set={setMic}
           disabled={locked}
@@ -492,7 +579,7 @@ function App() {
           db={levels[0]}
         />
         <DeviceRow
-          options={devices.outputs}
+          options={outputs}
           value={output}
           set={setOutput}
           disabled={locked}
@@ -529,14 +616,10 @@ function App() {
                 aria-label="My live voice"
                 disabled={locked}
                 value={route}
-                onChange={(e) => {
-                  setRoute(e.target.value);
-                  setMessage("");
-                  setResult(null);
-                  setError("");
-                }}
+                onChange={(e) => changeRoute(e.target.value)}
               >
                 <option value="preview">Preview in {targetLanguage}</option>
+                <option value="meeting">{targetLanguage} → VB-CABLE</option>
                 <option value="off">Captions only</option>
                 {destinationMissing && (
                   <option value={route} disabled>
@@ -544,7 +627,7 @@ function App() {
                   </option>
                 )}
                 <optgroup label="Send translated voice only to">
-                  {devices.outputs
+                  {outputs
                     .filter((d) => d.id !== output)
                     .map((d) => (
                       <option key={d.id} value={d.id}>
@@ -558,10 +641,58 @@ function App() {
           </div>
         </section>
       </div>
-      {error || destinationMissing ? (
+      {meeting && (
+        <section className="call" aria-label="Meeting app audio settings">
+          <div className="call-head">
+            <h2>In Meet, Zoom or Teams</h2>
+            {mode === "captions" ? (
+              <span>Virtual mic</span>
+            ) : (
+              <button
+                className="check"
+                disabled={locked || !!blocked}
+                onClick={() => start("cable")}
+              >
+                {verified && <ShieldCheck size={16} />}
+                {checking
+                  ? "Checking…"
+                  : verified
+                    ? "Verified · Retest"
+                    : "Check cable"}
+              </button>
+            )}
+          </div>
+          <div className="call-devices">
+            <div>
+              <span>Microphone</span>
+              <strong title={receive?.name}>
+                {receive?.name || "CABLE Output"}
+              </strong>
+            </div>
+            <div>
+              <span>Speakers</span>
+              <strong title={playback?.name}>
+                {playback?.name || "Your headphones"}
+              </strong>
+            </div>
+          </div>
+          {mode === "captions" && (
+            <Meter
+              db={status.cable_db ?? -80}
+              live={status.phase === "listening"}
+              name="Virtual microphone"
+            />
+          )}
+        </section>
+      )}
+      {error || blocked ? (
         <p role="alert">
           {error ||
-            "Voice destination unavailable. Choose a separate voice output or preview."}
+            (missingCable
+              ? "Install VB-CABLE, then refresh to find CABLE Input and CABLE Output."
+              : meeting && cableDefault
+                ? "Windows is sending system audio to the cable. Set headphones as the default output and refresh."
+                : "Voice destination unavailable. Choose a separate voice output or preview.")}
         </p>
       ) : (
         <p className="hint" role="status">
@@ -572,7 +703,7 @@ function App() {
       <footer>
         <button
           className="secondary"
-          disabled={!ready || mode === "captions"}
+          disabled={!ready || mode === "captions" || checking}
           onClick={() => (testing ? stop() : start("translated"))}
         >
           {testing ? (
@@ -584,7 +715,11 @@ function App() {
         </button>
         <button
           className="primary"
-          disabled={!ready || testing || destinationMissing}
+          disabled={
+            busy ||
+            (mode !== "captions" &&
+              (!ready || testing || checking || !!blocked))
+          }
           onClick={() => (mode === "captions" ? stop() : start("captions"))}
         >
           {mode === "captions" ? (
@@ -592,7 +727,11 @@ function App() {
           ) : (
             <ClosedCaptioning size={21} />
           )}
-          {mode === "captions" ? "Stop translation" : "Start live translation"}
+          {mode === "captions"
+            ? "Stop translation"
+            : meeting
+              ? "Start meeting mode"
+              : "Start live translation"}
         </button>
       </footer>
       {replay && (
@@ -604,7 +743,9 @@ function App() {
         </div>
       )}
       <aside>
-        {mode === "captions" ? (
+        {meeting && !testing ? (
+          "Use headphones. Tell participants your voice is translated. The mic test plays locally."
+        ) : mode === "captions" ? (
           "Voice matching uses only your microphone and resets when you stop."
         ) : testing ? (
           mode === "original" ? (

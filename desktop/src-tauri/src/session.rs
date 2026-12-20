@@ -1,5 +1,6 @@
 use crate::{
     audio::{self, Meter},
+    meeting,
     pcm::{FRAME, RATE},
     speech::{Engine, Event, VoiceModel},
 };
@@ -19,12 +20,14 @@ pub enum Mode {
     Captions,
     Translated,
     Original,
+    Cable,
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum VoiceRoute {
     Preview,
+    Meeting { device: String, microphone: String },
     Output { device: String },
     Off,
 }
@@ -33,10 +36,12 @@ impl VoiceRoute {
     fn destination<'a>(&'a self, meeting: &'a str) -> Result<Option<&'a str>, String> {
         match self {
             Self::Preview => Ok(Some(meeting)),
-            Self::Output { device } if device == meeting || device.is_empty() => {
+            Self::Output { device } | Self::Meeting { device, .. }
+                if device == meeting || device.is_empty() =>
+            {
                 Err("Choose a voice output separate from meeting playback.".into())
             }
-            Self::Output { device } => Ok(Some(device)),
+            Self::Output { device } | Self::Meeting { device, .. } => Ok(Some(device)),
             Self::Off => Ok(None),
         }
     }
@@ -46,6 +51,7 @@ impl VoiceRoute {
 pub struct Status {
     pub phase: &'static str,
     levels: [f32; 2],
+    cable_db: Option<f32>,
     captions: [String; 2],
     translations: [String; 2],
     japanese: bool,
@@ -59,6 +65,7 @@ pub struct Status {
 struct Shared {
     stop: AtomicBool,
     meters: [Arc<Meter>; 2],
+    cable_meter: Arc<Meter>,
     status: Mutex<Status>,
 }
 
@@ -79,6 +86,21 @@ impl Shared {
         voice: VoiceRoute,
         model: VoiceModel,
     ) -> Result<(), String> {
+        if mode == Mode::Cable {
+            let VoiceRoute::Meeting { device, microphone } = &voice else {
+                return Err("Select the meeting route before checking the cable.".into());
+            };
+            return meeting::check(device, microphone, || self.stopped());
+        }
+        let devices = audio::devices()?;
+        if devices.microphones.iter().any(|d| d.id == mic && d.cable)
+            || devices.outputs.iter().any(|d| d.id == output && d.cable)
+        {
+            return Err("Select a physical microphone and headphones for local audio.".into());
+        }
+        if let VoiceRoute::Meeting { device, microphone } = &voice {
+            meeting::validate(&devices, device, microphone)?;
+        }
         let captions = mode == Mode::Captions;
         let destination = if captions {
             voice.destination(&output)?
@@ -100,6 +122,21 @@ impl Shared {
         if let Some(engine) = engine {
             let other = audio::channel(&output, true, self.meters[1].clone(), true)
                 .map_err(|e| format!("Playback — {e}"))?;
+            // Measure the signal available to the call. Never send the return
+            // channel into transcription, voice matching or local playback.
+            let _monitor = if let VoiceRoute::Meeting { microphone, .. } = &voice {
+                Some(
+                    audio::channel(
+                        &audio::device(microphone, false)?,
+                        false,
+                        self.cable_meter.clone(),
+                        false,
+                    )
+                    .map_err(|e| format!("Cannot monitor CABLE Output. {e}"))?,
+                )
+            } else {
+                None
+            };
             let player = destination
                 .map(|id| {
                     let device = audio::device(id, true)?;
@@ -257,9 +294,11 @@ impl Session {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             meters: Default::default(),
+            cable_meter: Default::default(),
             status: Mutex::new(Status {
                 phase: "loading",
                 levels: [-80.0; 2],
+                cable_db: matches!(voice, VoiceRoute::Meeting { .. }).then_some(-80.0),
                 captions: Default::default(),
                 translations: Default::default(),
                 japanese,
@@ -303,6 +342,9 @@ impl Session {
         for (i, meter) in self.shared.meters.iter().enumerate() {
             current.levels[i] = meter.take_db()?;
         }
+        if current.cable_db.is_some() {
+            current.cable_db = Some(self.shared.cable_meter.take_db()?);
+        }
         Ok(current)
     }
 
@@ -340,5 +382,11 @@ mod tests {
         };
         assert_eq!(cable.destination("phones").unwrap(), Some("cable"));
         assert!(cable.destination("cable").is_err());
+        let meeting = VoiceRoute::Meeting {
+            device: "send".into(),
+            microphone: "receive".into(),
+        };
+        assert_eq!(meeting.destination("phones").unwrap(), Some("send"));
+        assert!(meeting.destination("send").is_err());
     }
 }

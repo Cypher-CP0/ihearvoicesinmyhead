@@ -40,6 +40,20 @@ class LiveTests(unittest.TestCase):
                 if size > 25:
                     self.assertGreater(len(chunks), 1)
 
+    def test_screen_pronunciation_changes_only_the_japanese_speech_prompt(self):
+        voice = QwenVoice.__new__(QwenVoice)
+        voice._reference = Mock(return_value=None)
+        voice._prompt = Mock(return_value=np.zeros((1, 1, 1024)))
+        voice._generate = Mock(return_value=[np.zeros(16)])
+        voice._decode = Mock(return_value=np.ones(1920, np.float32))
+        for language, phrase, spoken in (
+            ("en", "画面を共有してください。", "がめんを共有してください。"),
+            ("en", "計画面での課題", "計画面での課題"),
+            ("ja", "Please share your screen.", "Please share your screen."),
+        ):
+            voice.generate(language, phrase, None, "test")
+            self.assertEqual(voice._prompt.call_args.args[1], spoken)
+
     def test_short_first_chunk_is_played_even_if_it_is_the_last(self):
         voice = Mock()
         short = np.ones(2400, np.float32) * 0.5

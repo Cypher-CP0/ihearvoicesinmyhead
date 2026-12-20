@@ -13,24 +13,33 @@ use std::{
 
 #[derive(Serialize)]
 pub struct Endpoint {
-    id: String,
-    name: String,
-    default: bool,
+    pub id: String,
+    pub name: String,
+    pub cable: bool,
+    standard: bool,
+    pub default: bool,
 }
 
 #[derive(Serialize)]
 pub struct Devices {
-    microphones: Vec<Endpoint>,
-    outputs: Vec<Endpoint>,
+    pub microphones: Vec<Endpoint>,
+    pub outputs: Vec<Endpoint>,
 }
 
-fn list(devices: impl Iterator<Item = Device>, default: Option<Device>) -> Vec<Endpoint> {
+fn list(
+    devices: impl Iterator<Item = Device>,
+    default: Option<Device>,
+    playback: bool,
+) -> Vec<Endpoint> {
     let default = default.and_then(|d| d.id().ok());
     devices
         .filter_map(|d| {
             let id = d.id().ok()?;
+            let name = d.description().ok()?.name().to_owned();
             Some(Endpoint {
-                name: d.description().ok()?.name().to_owned(),
+                cable: crate::meeting::is_cable(&name),
+                standard: crate::meeting::standard(&name, playback),
+                name,
                 default: Some(&id) == default.as_ref(),
                 id: id.to_string(),
             })
@@ -44,10 +53,12 @@ pub fn devices() -> Result<Devices, String> {
         microphones: list(
             host.input_devices().map_err(|e| e.to_string())?,
             host.default_input_device(),
+            false,
         ),
         outputs: list(
             host.output_devices().map_err(|e| e.to_string())?,
             host.default_output_device(),
+            true,
         ),
     })
 }

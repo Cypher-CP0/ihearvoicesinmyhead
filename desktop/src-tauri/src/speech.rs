@@ -314,16 +314,23 @@ mod tests {
     #[test]
     #[ignore = "requires installed models and an English 16 kHz PCM speech clip"]
     fn translate_speech() {
-        check_live(VoiceModel::OpenVoice);
+        check_live(VoiceModel::OpenVoice, false);
     }
 
     #[test]
     #[ignore = "requires installed Qwen models and an English 16 kHz PCM speech clip"]
     fn qwen_live() {
-        check_live(VoiceModel::Qwen);
+        check_live(VoiceModel::Qwen, false);
     }
 
-    fn check_live(model: VoiceModel) {
+    #[test]
+    #[ignore = "sends translated test speech to VB-CABLE, run only outside calls"]
+    fn qwen_meeting() {
+        check_live(VoiceModel::Qwen, true);
+    }
+
+    fn check_live(model: VoiceModel, meeting: bool) {
+        use crate::{audio, meeting::standard};
         let root = std::env::var_os("RELAY_TEST_MODELS")
             .map(PathBuf::from)
             .unwrap_or_else(|| assets().unwrap());
@@ -344,6 +351,9 @@ mod tests {
         }
         let start = Instant::now();
         let mut results = vec![];
+        let mut cable = None;
+        let mut returned = Vec::new();
+        let mut sent = Vec::new();
         let mut chunks = 0;
         let mut audible = false;
         let mut complete = false;
@@ -353,7 +363,34 @@ mod tests {
                 assert!(!results.is_empty(), "Speech arrived before the caption");
                 assert!(!audio.is_empty());
                 audible |= audio.iter().any(|s| s.unsigned_abs() > 100);
+                if meeting {
+                    let (_, player) = cable.get_or_insert_with(|| {
+                        let devices = audio::devices().unwrap();
+                        let send = devices
+                            .outputs
+                            .iter()
+                            .find(|d| standard(&d.name, true))
+                            .unwrap();
+                        let receive = devices
+                            .microphones
+                            .iter()
+                            .find(|d| standard(&d.name, false))
+                            .unwrap();
+                        crate::meeting::validate(&devices, &send.id, &receive.id).unwrap();
+                        let input = audio::device(&receive.id, false).unwrap();
+                        let output = audio::device(&send.id, true).unwrap();
+                        (
+                            audio::channel(&input, false, Default::default(), true).unwrap(),
+                            audio::LivePlayer::open(&output, Default::default()).unwrap(),
+                        )
+                    });
+                    sent.extend_from_slice(audio);
+                    assert!(player.enqueue(audio.clone()));
+                }
                 chunks += 1;
+            }
+            if let Some((input, _)) = &cable {
+                returned.extend(input.frames.try_iter());
             }
             if let Some(Event::Generating { active: false }) = event {
                 complete = true;
@@ -388,5 +425,79 @@ mod tests {
             assert_eq!(chunks, 1, "Duplicate voice output");
         }
         println!("Received {chunks} audio chunk(s)");
+        if let Some((input, player)) = cable {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while player.playing() {
+                assert!(Instant::now() < deadline);
+                returned.push(input.frames.recv_timeout(Duration::from_secs(2)).unwrap());
+            }
+            for _ in 0..10 {
+                returned.push(input.frames.recv_timeout(Duration::from_secs(2)).unwrap());
+            }
+            drop(input);
+            drop(player);
+            // Compare the source and return using the same recognizer. Windows
+            // resampling and device delays can change the start and end padding.
+            let mut direct = vec![0i16; FRAME * 8];
+            direct.extend(sent);
+            direct.extend([0i16; FRAME * 20]);
+            for frame in direct.chunks_exact(FRAME) {
+                engine.submit(1, frame.try_into().unwrap()).unwrap();
+                thread::sleep(Duration::from_millis(20));
+            }
+            let comparison = Instant::now();
+            loop {
+                assert!(comparison.elapsed() < Duration::from_secs(6));
+                match engine.event().unwrap() {
+                    Some(Event::Caption {
+                        source: 1,
+                        text,
+                        translation,
+                    }) => {
+                        println!("Before cable {text} → {translation}");
+                        break;
+                    }
+                    Some(Event::Generating { active: true } | Event::Voice { .. }) => {
+                        panic!("Echo from incoming audio")
+                    }
+                    _ => thread::sleep(Duration::from_millis(20)),
+                }
+            }
+            // Treat the returned audio as a remote speaker. It must be
+            // captioned in English without generating an echo into the call.
+            returned.extend([[0; FRAME]; 20]);
+            for frame in returned {
+                engine.submit(1, frame).unwrap();
+                thread::sleep(Duration::from_millis(20));
+            }
+            let start = Instant::now();
+            let mut received = false;
+            while start.elapsed() < Duration::from_secs(8) {
+                match engine.event().unwrap() {
+                    Some(Event::Caption {
+                        source: 1,
+                        text,
+                        translation,
+                    }) => {
+                        println!("Virtual mic transcript {text} → {translation}");
+                        assert!(text.chars().any(|c| matches!(c,'ぁ'..='ヿ'|'一'..='鿿')));
+                        assert!(translation.chars().any(|c| c.is_ascii_alphabetic()));
+                        received = true;
+                    }
+                    Some(Event::Generating { active: true } | Event::Voice { .. }) => {
+                        panic!("Echo from incoming audio")
+                    }
+                    _ => {}
+                }
+                if received && start.elapsed() > Duration::from_secs(2) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                received,
+                "No translated speech returned by the virtual cable"
+            );
+        }
     }
 }

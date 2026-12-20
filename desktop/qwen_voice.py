@@ -237,6 +237,10 @@ class QwenVoice:
     def stream(self, language, text, wav, transcript, live=True):
         reference = self._reference(wav, transcript)
         target = "japanese" if language == "en" else "english"
+        # Preserve the voiced first syllable of "screen" in meeting requests.
+        # Use the phonetic reading only for synthesis. Keep displayed text intact.
+        if target == "japanese" and text.startswith("画面"):
+            text = "がめん" + text[2:]
         prompt = self._prompt(target, text, reference)
         streaming = live and self.wave and self.steps and prompt.shape[1] <= self.steps.size
         frames = []
