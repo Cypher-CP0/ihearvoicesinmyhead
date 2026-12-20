@@ -138,8 +138,14 @@ function Captions() {
               </span>
               {line ? (
                 <b aria-live="polite" key={line}>
-                  <strong lang={ja ? "en" : "ja"}>{translations[i]}</strong>
-                  <small lang={ja ? "ja" : "en"}>{line}</small>
+                  {translations[i] ? (
+                    <>
+                      <strong lang={ja ? "en" : "ja"}>{translations[i]}</strong>
+                      <small lang={ja ? "ja" : "en"}>{line}</small>
+                    </>
+                  ) : (
+                    <strong lang={ja ? "ja" : "en"}>{line}</strong>
+                  )}
                 </b>
               ) : (
                 <b className="waiting">

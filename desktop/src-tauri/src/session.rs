@@ -181,6 +181,12 @@ impl Shared {
                 }
                 while let Some(event) = engine.event()? {
                     match event {
+                        Event::Recognized { source, text } if source < 2 => {
+                            let mut state = self.status.lock().unwrap();
+                            state.captions[source] = text;
+                            state.translations[source].clear();
+                            last_text[source] = Instant::now();
+                        }
                         Event::Caption {
                             source,
                             text,

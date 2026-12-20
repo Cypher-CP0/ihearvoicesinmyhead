@@ -4,11 +4,13 @@ import logging
 import os
 import queue
 import re
+import subprocess
 import sys
 import threading
 import time
 from collections import deque
 from pathlib import Path
+from typing import NamedTuple
 
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
@@ -32,6 +34,10 @@ PACKET = 640  # 40 ms, mono, little-endian i16
 
 
 def meeting_terms(text):
+    # In a call, "on your side" in a question about reception means at
+    # the other endpoint. Keep literal uses such as "I'm on your side".
+    text = re.sub(r"\b(how(?:'s| is) (?:it|the (?:sound|audio|video|connection))) on your (?:side|end)\b",
+                  r"\1 over there", text, flags=re.IGNORECASE)
     # The model sometimes reverses "unmute" in polite requests. Expand the
     # English verb for translation only, preserving the original transcript.
     def expand(match):
@@ -73,11 +79,84 @@ def load_asr(folder, share_gpu=False):
                         local_files_only=True)
 
 
+class Word(NamedTuple):
+    word: str
+    start: float
+    end: float
+
+
+def english_words(tokens, starts, durations, length):
+    """Merge subwords and punctuation before finding a safe audio boundary."""
+    words = []
+    for i, (token, start) in enumerate(zip(tokens, starts, strict=True)):
+        if not token:
+            continue
+        span = durations[i] if i < len(durations) else 0.08
+        end = min(length, start + max(0.08, span))
+        if words and not token[0].isspace():
+            last = words[-1]
+            words[-1] = Word(last.word + token, last.start, max(last.end, end))
+        else:
+            words.append(Word(token, start, end))
+    return words
+
+
+class EnglishRecognizer:
+    def __init__(self, folder):
+        source = globals().get("PARAKEET_WORKER")
+        if source is None:
+            source = Path(__file__).with_name("parakeet_worker.py").read_text(encoding="utf8")
+        self.child = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-u", "-c", source, str(folder.resolve())],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if self.child.stdout.readline().strip() != b"ready":
+            self.close()
+            raise RuntimeError("English recognition startup failed")
+
+    def decode(self, audio):
+        data = np.asarray(audio, dtype="<f4").tobytes()
+        self.child.stdin.write(len(data).to_bytes(4, "little") + data)
+        self.child.stdin.flush()
+        text, tokens, starts, spans = json.loads(self.child.stdout.readline())
+        return text.strip(), english_words(tokens, starts, spans, len(audio) / RATE)
+
+    def close(self):
+        self.child.terminate()
+        self.child.wait()
+        self.child.stdin.close()
+        self.child.stdout.close()
+
+
 class Pipeline:
-    def __init__(self, folder, languages=("en", "ja"), share_gpu=False):
-        self.asr = load_asr(folder, share_gpu)
+    def __init__(self, folder, languages=("en", "ja"), share_gpu=False, english=False):
+        self.folder = folder
+        self.share_gpu = share_gpu
+        self.english = None
+        if english and (folder / "parakeet-runtime").is_dir():
+            try:
+                self.english = EnglishRecognizer(folder)
+            except (OSError, RuntimeError):
+                logging.warning("Using Whisper for English")
+        self.asr = None if self.english else load_asr(folder, share_gpu)
         models = {"en": "quickmt-en-ja", "ja": "quickmt-ja-en"}
         self.translate = {lang: Translator(folder / models[lang]) for lang in languages}
+
+    def decode_english(self, audio):
+        if self.english is not None:
+            try:
+                return self.english.decode(audio)
+            except (OSError, ValueError, RuntimeError):
+                self.english.close()
+                self.english = None
+                logging.warning("English worker unavailable, retrying with Whisper")
+        return None
+
+    def whisper(self):
+        if self.asr is None:
+            self.asr = load_asr(self.folder, self.share_gpu)
+        return self.asr
 
     def recognize_and_translate(self, audio, language):
         text = self.transcribe(audio, language)
@@ -87,7 +166,9 @@ class Pipeline:
         return text, self.translate[language](source)
 
     def transcribe(self, audio, language):
-        segments, _ = self.asr.transcribe(
+        if language == "en" and (result := self.decode_english(audio)) is not None:
+            return result[0]
+        segments, _ = self.whisper().transcribe(
             audio, language=language, task="transcribe", temperature=0,
             beam_size=3, condition_on_previous_text=False, without_timestamps=True,
             vad_filter=False, suppress_blank=True,
@@ -95,7 +176,9 @@ class Pipeline:
         return "".join(s.text for s in segments if s.avg_logprob > -1.1).strip()
 
     def timed_words(self, audio, language):
-        segments, _ = self.asr.transcribe(
+        if language == "en" and (result := self.decode_english(audio)) is not None:
+            return result[1]
+        segments, _ = self.whisper().transcribe(
             audio, language=language, task="transcribe", temperature=0,
             beam_size=3, condition_on_previous_text=False, word_timestamps=True,
             vad_filter=False, suppress_blank=True,
@@ -169,6 +252,10 @@ def clause_end(words, start, duration, language):
             "and", "but", "then", "now", "because", "so", "please", "we", "i", "they", "you"
         }
         gap = min(0.35, max(0, right.start - left.end))
+        # Parakeet token times are quantized in 80 ms steps. A one- or
+        # two-frame gap inside a noun phrase is not a speaker pause.
+        if isinstance(left, Word) and gap < 0.20:
+            gap = 0
         score = 5 * punctuation + 2 * comma + 1.3 * restart + 5 * gap
         if language == "en" and following in {"and", "but", "because"}:
             score += 1.2
@@ -176,7 +263,7 @@ def clause_end(words, start, duration, language):
             "a", "an", "the", "to", "of", "for", "with", "in", "on", "about",
             "what", "when", "who", "where", "how", "which", "why", "because",
             "if", "that", "whether", "and", "or", "but", "can", "will", "should",
-            "i", "we", "they", "you", "he", "she", "it", "everyone",
+            "i", "we", "they", "you", "he", "she", "it", "everyone", "be", "might",
         }:
             # "what we did" and "because I ..." need the following subject.
             # Only consider this split as a last resort in a long window.
@@ -194,8 +281,8 @@ def clause_end(words, start, duration, language):
     return max(choices)[1] if choices else 0
 
 
-def live_result(pipeline, language, phrase, context):
-    """Speculative work is pure. Install its new context only after pause confirmation."""
+def live_result(pipeline, language, phrase, context, preview=None):
+    """Only preview ongoing speech. Pause candidates stay private until confirmed."""
     if not phrase.more and context is None:
         text, translation = pipeline.recognize_and_translate(phrase.audio, language)
         return (text, translation, phrase.audio, text), None
@@ -212,6 +299,10 @@ def live_result(pipeline, language, phrase, context):
     if phrase.more:
         if not cut:
             if duration < 9:
+                if preview and len(words) > 1:
+                    # Show what we have locally while waiting for a clause.
+                    # Keep the unstable last word and full audio for the next pass.
+                    preview("".join(w.word for w in words[:-1]).strip())
                 return None, (audio, boundary, previous)
             # Never finalize a partial last word just to bound the window.
             # Retry recent speech if recognition was empty or timestamps stale.
@@ -253,15 +344,17 @@ class Phrase:
 
 class Segmenter:
     """Independent recurrent Silero state for one speaker. A pause commits a phrase."""
-    def __init__(self, early=False):
+    def __init__(self, early=False, fast_english=False):
         self.early = early
+        self.fast_english = fast_english
         self.continuing = False
         self.candidate = None
         self.vad = get_vad_model().session
         self.h = np.zeros((1, 1, 128), dtype=np.float32)
         self.c = self.h.copy()
         self.tail = np.zeros(64, dtype=np.float32)
-        self.lead = deque(maxlen=8)
+        self.lead = deque(maxlen=12)
+        self.idle = 0
         self.frames = []
         self.quiet = 0
         self.voiced = 0
@@ -277,11 +370,20 @@ class Segmenter:
         )
         for block, score in zip(context, scores.reshape(-1)):
             frame = block[64:]
-            speech = score >= (0.32 if self.frames else 0.54)
+            speech = score >= (0.28 if self.frames or self.continuing else 0.46)
             if not self.frames and not self.continuing:
                 if not speech:
                     self.lead.append(frame)
+                    self.idle += 1
+                    # After loud speech Silero can suppress a quiet next
+                    # turn. Forget its recurrent state during long silence,
+                    # keeping the actual pre-roll and partial input frame.
+                    if self.idle >= 16:
+                        self.h.fill(0)
+                        self.c.fill(0)
+                        self.idle = 0
                     continue
+                self.idle = 0
                 self.frames.extend(self.lead)
                 self.lead.clear()
             self.frames.append(frame)
@@ -300,6 +402,10 @@ class Segmenter:
             # Look for the first complete clause sooner. Later passes keep
             # their larger stride to leave GPU time for voice generation.
             stride = 112 if self.continuing else 80  # 32 ms per VAD frame
+            if self.fast_english:
+                # CPU recognition can check for a clause more frequently
+                # without taking the GPU away from voice generation.
+                stride = 80
             if paused or (len(self.frames) >= stride and speech):
                 if self.candidate is not None:
                     self.candidate.decide()
@@ -309,6 +415,9 @@ class Segmenter:
                     phrase.decide()
                     yield phrase
                 self.continuing = not paused
+                if paused:
+                    self.h.fill(0)
+                    self.c.fill(0)
                 self.frames.clear()
                 self.quiet = self.voiced = 0
 
@@ -361,7 +470,10 @@ def recognized_phrases(pipeline, languages, pending):
         source, phrase = item
         if phrase.cancelled:
             continue
-        result, carry = live_result(pipeline, languages[source], phrase, contexts[source])
+        # Publish drafts through the same FIFO as translations, so a slow
+        # SAM response cannot overwrite a later draft.
+        draft = []
+        result, carry = live_result(pipeline, languages[source], phrase, contexts[source], draft.append)
         # A late Bluetooth packet can delay confirmation. Capture resolves
         # the decision on resumed speech, confirmed silence or disconnection.
         phrase.decided.wait()
@@ -371,6 +483,8 @@ def recognized_phrases(pipeline, languages, pending):
         contexts[source] = carry
         if result is not None:
             yield source, phrase.captured, continuous, result
+        elif draft and draft[0]:
+            yield source, phrase.captured, continuous, (draft[0] + "…", None, None, None)
 
 
 def prefetch_phrases(phrases):
@@ -406,12 +520,15 @@ def main(folder, language, speak=True, model="openvoice", backend="local"):
             emit(event="error", message=SAM_ERROR if sam else
                  "AWS translation unavailable. Check the SDK, sign-in, region and Lambda deployment.")
             return
-    pipeline = Pipeline(folder, () if remote else ("en", "ja"), share_gpu=speak and model == "qwen")
+    pipeline = Pipeline(folder, () if remote else ("en", "ja"),
+                        share_gpu=speak and model == "qwen", english=language == "en")
     if remote:
         # Keep speculative recognition local until the pause is confirmed.
         pipeline.translate = {"en": str, "ja": str}
     languages = [language, "ja" if language == "en" else "en"]
-    segments = [Segmenter(early=pipeline.asr.model.device == "cuda") for _ in range(2)]
+    device = "parakeet" if pipeline.english else pipeline.asr.model.device
+    segments = [Segmenter(early=device != "cpu", fast_english=bool(pipeline.english and lang == "en"))
+                for lang in languages]
     pending = queue.Queue(maxsize=12)
     voices = queue.Queue(maxsize=10) if speak else None
     voice_thread = None
@@ -424,7 +541,7 @@ def main(folder, language, speak=True, model="openvoice", backend="local"):
     # Initialize speech decoding and translations before accepting live input.
     pipeline.transcribe(np.zeros(RATE, np.float32), language)
     pipeline.translate[language]("こんにちは" if language == "ja" else "Hello")
-    emit(event="ready", device=pipeline.asr.model.device, packet=PACKET)
+    emit(event="ready", device=device, packet=PACKET)
     if voice_thread and not voice_thread.is_alive():
         emit(event="warning", message="Voice unavailable. Run setup_speech.py or switch models.")
     threading.Thread(target=capture, args=(segments, pending), daemon=True).start()
@@ -433,7 +550,12 @@ def main(folder, language, speak=True, model="openvoice", backend="local"):
         phrases = prefetch_phrases(phrases)
     for source, captured, continuous, result in phrases:
         text, translation, audio, reference_text = result
+        if translation is None:
+            emit(event="recognized", source=source, text=text)
+            continue
         if translation and remote is not None:
+            # The finalized source is already available while SAM runs.
+            emit(event="recognized", source=source, text=text)
             try:
                 translation = remote(languages[source], translation)
             except Exception:
@@ -744,7 +866,7 @@ def replay(folder, language, model, sam=False):
     if not spans:
         emit(event="error", message="No speech detected. Try a short sentence during the countdown.")
         return
-    pipeline = Pipeline(folder, () if sam else [language])
+    pipeline = Pipeline(folder, () if sam else [language], english=language == "en")
     audio = clip[spans[0]["start"]:spans[-1]["end"]]
     if sam:
         try:
@@ -756,8 +878,9 @@ def replay(folder, language, model, sam=False):
             return
     else:
         text, translation = pipeline.recognize_and_translate(audio, language)
-    # Replay has finished recognizing the entire clip. Release Whisper and
-    # translation resources before loading the voice model on the same GPU.
+    # Release recognition and translation resources before voice synthesis.
+    if pipeline.english:
+        pipeline.english.close()
     del pipeline
     if not translation:
         emit(event="error", message="Could not translate the clip. Check ‘I speak’ and try again.")

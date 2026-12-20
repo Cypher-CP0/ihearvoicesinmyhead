@@ -25,6 +25,10 @@ def main():
     if args.qwen_cuda:
         command.extend(["onnx==1.20.1", "ml_dtypes==0.5.4"])
     subprocess.run(command, check=True)
+    # Isolate sherpa's CPU DLLs from the ONNX Runtime used for voice synthesis.
+    subprocess.run([str(python), "-m", "pip", "install", "--only-binary=:all:",
+                    "--upgrade", "--target", str(args.dest / "parakeet-runtime"),
+                    "sherpa-onnx==2.0.4"], check=True)
     if args.qwen_cuda:
         # Keep GPU and CPU builds of ONNX Runtime in separate directories.
         subprocess.run([str(python), "-m", "pip", "install", "--only-binary=:all:",

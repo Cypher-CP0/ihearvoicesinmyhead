@@ -10,6 +10,68 @@ from qwen_voice import QwenVoice
 
 
 class LiveTests(unittest.TestCase):
+    def test_english_tokens_keep_contractions_and_punctuation(self):
+        tokens = [" I", "'", "m", " speak", "ing", " Japan", "ese", "."]
+        words = engine.english_words(tokens, [i / 8 for i in range(8)], [0.125] * 8, 1.0)
+        self.assertEqual(words, [engine.Word(" I'm", 0, 0.375),
+                                 engine.Word(" speaking", 0.375, 0.625),
+                                 engine.Word(" Japanese.", 0.625, 1.0)])
+
+    def test_failed_english_process_retries_same_audio_with_whisper(self):
+        pipeline = engine.Pipeline.__new__(engine.Pipeline)
+        worker = pipeline.english = Mock()
+        worker.decode.side_effect = BrokenPipeError()
+        pipeline.asr = Mock()
+        pipeline.asr.transcribe.return_value = ([SimpleNamespace(avg_logprob=-0.3, text="hello")], None)
+        mic = np.ones(16000, np.float32)
+        with patch.object(engine.logging, "warning"):
+            self.assertEqual(pipeline.transcribe(mic, "en"), "hello")
+        self.assertIs(pipeline.asr.transcribe.call_args.args[0], mic)
+        worker.close.assert_called_once()
+        self.assertIsNone(pipeline.english)
+
+    def test_english_worker_never_receives_japanese_audio(self):
+        pipeline = engine.Pipeline.__new__(engine.Pipeline)
+        pipeline.english = Mock()
+        pipeline.asr = Mock()
+        pipeline.asr.transcribe.return_value = ([], None)
+        self.assertEqual(pipeline.timed_words(np.zeros(16000), "ja"), [])
+        pipeline.english.decode.assert_not_called()
+
+    def test_english_checks_more_often_without_dropping_the_tail(self):
+        with patch.object(engine, "get_vad_model"):
+            segment = engine.Segmenter(early=True, fast_english=True)
+        scores = np.array([1] * 162 + [0] * 11)
+        segment.vad.run.return_value = scores, segment.h, segment.c
+        pcm = np.arange(len(scores) * 512, dtype=np.float32)
+        parts = list(segment.feed(pcm))
+        self.assertEqual([len(p.audio) // 512 for p in parts], [80, 80, 5])
+        np.testing.assert_array_equal(np.concatenate([p.audio for p in parts]), pcm[:165 * 512])
+
+    def test_call_idiom_changes_only_the_translation_prompt(self):
+        self.assertEqual(engine.meeting_terms("How is the audio on your side?"),
+                         "How is the audio over there?")
+        self.assertEqual(engine.meeting_terms("I'm on your side."), "I'm on your side.")
+
+    def test_quiet_turn_after_loud_speech_keeps_onset(self):
+        with patch.object(engine, "get_vad_model"):
+            segment = engine.Segmenter()
+
+        def feed(scores):
+            segment.vad.run.return_value = np.array(scores), np.ones_like(segment.h), np.ones_like(segment.c)
+            return list(segment.feed(np.ones(len(scores) * 512, np.float32)))
+
+        feed([1] * 12 + [0] * 10)
+        self.assertFalse(segment.h.any() or segment.c.any())
+        feed([0] * 16)
+        self.assertFalse(segment.h.any() or segment.c.any())
+        second, = feed([0.48] * 6 + [0] * 10)
+        self.assertEqual(len(second.audio), (12 + 6 + 10) * 512)
+
+    def test_token_timing_jitter_does_not_force_an_early_split(self):
+        words = [engine.Word(" same", 1.1, 1.52), engine.Word(" thing", 1.68, 2.1)]
+        self.assertEqual(engine.clause_end(words, 0, 2.56, "en"), 0)
+
     def test_translation_prefetch_keeps_both_channels_in_order(self):
         pending = engine.queue.Queue()
         pipeline = Mock()
@@ -84,6 +146,21 @@ class LiveTests(unittest.TestCase):
         self.assertIsNone(result)
         np.testing.assert_array_equal(context[0], audio)
         self.assertEqual(context[1], 0)
+
+    def test_incomplete_english_preview_is_never_sent_for_translation(self):
+        pipeline = Mock()
+        pipeline.timed_words.return_value = [
+            engine.Word(" Please", 0, 0.5), engine.Word(" review", 0.5, 1),
+            engine.Word(" the", 1, 1.3), engine.Word(" rep", 1.3, 1.7),
+        ]
+        pending = engine.queue.Queue()
+        phrase = engine.Phrase([np.ones(32000, np.float32)], more=True)
+        phrase.decide()
+        pending.put((0, phrase))
+        pending.put(None)
+        result, = engine.recognized_phrases(pipeline, ["en", "ja"], pending)
+        self.assertEqual(result[3], ("Please review the…", None, None, None))
+        pipeline.translate.assert_not_called()
 
     def test_partial_word_is_redecoded_and_context_is_not_repeated(self):
         def word(start, end, text):

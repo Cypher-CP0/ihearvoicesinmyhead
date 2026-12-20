@@ -15,6 +15,10 @@ use std::{
 #[serde(tag = "event", rename_all = "lowercase")]
 pub enum Event {
     Ready,
+    Recognized {
+        source: usize,
+        text: String,
+    },
     Generating {
         active: bool,
     },
@@ -146,6 +150,9 @@ impl Engine {
         // Keep the worker embedded without hitting the Windows command line limit.
         // Only the fixed-length bundled source precedes the raw audio stream.
         let source = concat!(
+            "PARAKEET_WORKER = r\"\"\"\n",
+            include_str!("../../parakeet_worker.py"),
+            "\n\"\"\"\n",
             include_str!("../../live_cuda.py"),
             "\n",
             include_str!("../../qwen_voice.py"),
@@ -390,6 +397,7 @@ mod tests {
         let mut chunks = 0;
         let mut audible = false;
         let mut complete = false;
+        let mut recognized = None;
         while start.elapsed() < Duration::from_secs(90) {
             let event = engine.event().unwrap();
             if let Some(Event::Voice { ref audio }) = event {
@@ -432,6 +440,10 @@ mod tests {
             if let Some(Event::Warning { ref message }) = event {
                 panic!("{message}");
             }
+            if let Some(Event::Recognized { source, ref text }) = event {
+                assert_eq!(source, 0);
+                recognized = Some(text.clone());
+            }
             if let Some(Event::Caption {
                 source,
                 text,
@@ -440,6 +452,9 @@ mod tests {
             {
                 assert_eq!(source, 0);
                 assert!(!text.is_empty());
+                if matches!(model, VoiceModel::QwenSam) {
+                    assert_eq!(recognized.take().as_ref(), Some(&text));
+                }
                 assert!(
                     translation
                         .chars()
