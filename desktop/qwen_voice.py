@@ -40,6 +40,26 @@ class CudaPredictor:
         return self.prediction.numpy()
 
 
+def paced_reference(wav, speed):
+    import av
+
+    graph = av.filter.Graph()
+    source = graph.add_abuffer(sample_rate=24000, format="flt", layout="mono")
+    graph.link_nodes(source, graph.add("atempo", str(speed)), graph.add("abuffersink"))
+    graph.configure()
+    frame = av.AudioFrame.from_ndarray(np.ascontiguousarray(wav[None]), format="flt", layout="mono")
+    frame.sample_rate = 24000
+    graph.push(frame)
+    graph.push(None)
+    result = []
+    while True:
+        try:
+            result.append(graph.pull().to_ndarray().ravel())
+        except av.error.EOFError:
+            break
+    return np.concatenate(result)
+
+
 class QwenVoice:
     def __init__(self, folder):
         import onnxruntime as ort
@@ -113,6 +133,8 @@ class QwenVoice:
         self.cache_names = [i.name for i in self.talker.get_inputs()[3:]]
         self.reference = None
         self.ref_length = 0
+        self.continuous = False
+        self.paced = None
 
     def _text(self, ids):
         return self.text.run(None, {"text_ids": np.array([ids], np.int64)})[0]
@@ -123,17 +145,28 @@ class QwenVoice:
     def _embed(self, codes):
         return self.residual.run(None, {"codec_ids": codes})[0][None]
 
+    def _codes(self, wav):
+        blocks = np.pad(wav, (0, -len(wav) % 24000)).reshape(-1, 1, 1, 24000)
+        codes = np.concatenate([self.encoder.run(None, {"audio": b})[0][0] for b in blocks])
+        # Each 1 s window rounds up to 13 frames. Drop the padded final frames.
+        count = 13 * (len(blocks) - 1) + ((len(wav) - 1) % 24000) // 1920 + 1
+        return self._embed(codes[:count])
+
     def _reference(self, wav, transcript):
         # Cache one prompt per session. Prefer a longer phrase to a short greeting.
         if self.reference is None or (self.ref_length < 72000 and len(wav) > self.ref_length):
             speaker = self.speaker.run(None, {"audio": wav[None]})[0].reshape(1, 1, -1)
-            blocks = np.pad(wav, (0, -len(wav) % 24000)).reshape(-1, 1, 1, 24000)
-            codes = np.concatenate([self.encoder.run(None, {"audio": b})[0][0] for b in blocks])
-            # Each 1 s window rounds up to 13 frames. Drop the padded final frames.
-            codes = codes[:13 * (len(blocks) - 1) + ((len(wav) - 1) % 24000) // 1920 + 1]
-            self.reference = speaker, self.tokenizer.encode(transcript).ids, self._embed(codes)
+            self.reference = speaker, self.tokenizer.encode(transcript).ids, wav
             self.ref_length = len(wav)
-        return self.reference
+            self.paced = {}
+        speaker, words, original = self.reference
+        # For uninterrupted speech, shorten only the timing example. Speaker
+        # identity is always encoded from the original, unmodified microphone.
+        quick = self.continuous and len(original) >= 24000
+        if quick not in self.paced:
+            example = paced_reference(original, 1.18) if quick else original
+            self.paced[quick] = self._codes(example)
+        return speaker, words, self.paced[quick]
 
     def _prompt(self, lang, text, reference):
         speaker, words, speech = reference
@@ -220,7 +253,7 @@ class QwenVoice:
             yield codes[0]
             prompt = self._embed(codes) + self.pad
         else:
-            raise ValueError("Qwen reached the speech duration limit")
+            raise TimeoutError("Qwen reached the speech duration limit")
 
     def _decode(self, frames, start):
         # The causal decoder consumes 25 frames. Retain left context and
@@ -246,7 +279,7 @@ class QwenVoice:
         frames = []
         start = 0
         threshold = 11 if streaming else 25
-        for code in self._generate(prompt, min(180, max(55, 4 * len(text)))):
+        for code in self._generate(prompt, min(180, max(90, 6 * len(text)))):
             frames.append(code)
             if len(frames) == 1:
                 first = time.perf_counter()

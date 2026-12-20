@@ -1,5 +1,6 @@
 """No microphone or downloaded weights required. Run with the speech environment."""
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -19,10 +20,106 @@ class LiveTests(unittest.TestCase):
 
         early, = feed([1] * 6 + [0] * 3)
         self.assertFalse(early.decided.is_set())
-        final, = feed([1] * 6 + [0] * 7)
+        final, = feed([1] * 6 + [0] * 10)
         self.assertTrue(early.decided.is_set() and early.cancelled)
         self.assertTrue(final.decided.is_set() and not final.cancelled)
         self.assertEqual(len(final.audio), 18 * 512)
+
+    def test_continuous_window_flushes_even_a_one_frame_tail(self):
+        with patch.object(engine, "get_vad_model"):
+            segment = engine.Segmenter(early=True)
+        scores = np.array([1] * 113 + [0] * 12)
+        segment.vad.run.return_value = scores, segment.h, segment.c
+        audio = np.arange(len(scores) * 512, dtype=np.float32)
+        first, final = segment.feed(audio)
+        self.assertTrue(first.more)
+        self.assertFalse(final.more)
+        self.assertTrue(final.decided.is_set())
+        self.assertFalse(final.cancelled)
+        np.testing.assert_array_equal(np.concatenate([first.audio, final.audio]), audio[:116 * 512])
+
+    def test_partial_word_is_redecoded_and_context_is_not_repeated(self):
+        def word(start, end, text):
+            return SimpleNamespace(start=start, end=end, word=text)
+
+        pipeline = Mock()
+        pipeline.translate = {"en": lambda text: text}
+        pipeline.timed_words.side_effect = [
+            [word(0, 1.5, " The meeting"), word(1.5, 2.4, " ended."),
+             word(2.5, 3.0, " Send"), word(3.0, 3.5, " rep-")],
+            [word(0, 0.7, " meeting"), word(0.7, 1.6, " ended,"),
+             word(1.7, 2.0, " Send"), word(2.1, 2.8, " reports.")],
+        ]
+        phrase = engine.Phrase([np.ones(56000, np.float32)], more=True)
+        first, context = engine.live_result(pipeline, "en", phrase, None)
+        self.assertEqual(first[0], "The meeting ended.")
+        last = engine.Phrase([np.ones(16000, np.float32)])
+        final, context = engine.live_result(pipeline, "en", last, context)
+        self.assertEqual(final[0], "Send reports.")
+        self.assertIsNone(context)
+
+    def test_intentional_repetition_survives_overlap(self):
+        words = [SimpleNamespace(start=i / 5, end=(i + 1) / 5, word=" yes") for i in range(3)]
+        self.assertEqual(engine.next_word(words, 0.4, [" yes", " yes"]), 2)
+
+    def test_clause_window_progresses_even_with_early_punctuation(self):
+        words = [SimpleNamespace(start=i, end=i + 1, word=" word") for i in range(9)]
+        words[3].word = " word."
+        cut = engine.clause_end(words, 1.6, 9.5, "en")
+        self.assertGreaterEqual(words[cut - 1].end, 5)
+        self.assertLess(cut, len(words))
+
+    def test_japanese_overlap_without_spaces(self):
+        words = [SimpleNamespace(start=i / 2, end=(i + 1) / 2, word=w)
+                 for i, w in enumerate(["会議", "です。", "次の", "議題", "です。", "はい"])]
+        self.assertEqual(engine.next_word(words, 1.0, ["会議", "です。"]), 2)
+        self.assertEqual(engine.clause_end(words, 0, 3.2, "ja"), 5)
+        breaks = engine.japanese_breaks("もう少し大きくしましょう")
+        self.assertNotIn(3, breaks)
+        self.assertIn(4, breaks)
+
+    def test_long_voice_prompts_preserve_all_text(self):
+        for language, text in [
+            ("en", "こんにちは。画面を共有してください。次の議題について説明をお願いします。" * 5),
+            ("en", "さまざまな状況で正しく動作することを確認しています" * 4),
+            ("ja", "A" * 242),
+            ("ja", "Please show me the latest changes. We need the final version by tomorrow. " * 4),
+        ]:
+            parts = list(engine.speech_parts(text, language))
+            self.assertGreater(len(parts), 1)
+            self.assertEqual("".join("".join(parts).split()), "".join(text.split()))
+            self.assertLessEqual(max(map(len, parts)), 38 if language == "en" else 105)
+
+    def test_voice_limit_does_not_discard_following_sentences(self):
+        jobs = Mock()
+        sentence = "このプロジェクトについて確認したいことがあります。"
+        jobs.get.side_effect = [(sentence * 2, np.ones(16000), "test", True, 0), StopIteration]
+        with patch.object(engine, "load_voice"), patch.object(engine, "emit") as emit, \
+             patch.object(engine, "live_voice", side_effect=[TimeoutError(), [np.array([123])]]), \
+             patch.object(engine.logging, "exception"), self.assertRaises(StopIteration):
+            engine.voice_worker(jobs, None, "en", "qwen", Mock())
+        events = [call.kwargs for call in emit.call_args_list]
+        self.assertEqual([e["event"] for e in events], ["generating", "warning", "voice", "generating"])
+        self.assertIn("limit", events[1]["message"])
+        self.assertEqual(events[2]["audio"], [123])
+        self.assertFalse(events[-1]["active"])
+
+    def test_continuous_timing_keeps_the_same_speaker_embedding(self):
+        voice = QwenVoice.__new__(QwenVoice)
+        voice.reference = None
+        voice.speaker = Mock()
+        voice.speaker.run.return_value = [np.ones(12)]
+        voice.tokenizer = Mock()
+        voice._codes = Mock(side_effect=lambda samples: len(samples))
+        wav = np.sin(np.arange(72000, dtype=np.float32) * 0.05)
+        voice.continuous = True
+        quick = voice._reference(wav, "test")
+        voice.continuous = False
+        normal = voice._reference(wav, "test")
+        self.assertIs(quick[0], normal[0])
+        self.assertLess(quick[2], normal[2])
+        self.assertEqual(normal[2], len(wav))
+        voice.speaker.run.assert_called_once()
 
     def test_stream_never_repeats_context_or_outputs_padding(self):
         voice = QwenVoice.__new__(QwenVoice)

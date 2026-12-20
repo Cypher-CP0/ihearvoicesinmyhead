@@ -143,7 +143,7 @@ function Captions() {
                     ? "…"
                     : i
                       ? "Waiting for meeting audio…"
-                      : "Speak and pause briefly for the translation."}
+                      : "Speak naturally. Captions appear as you talk."}
                 </b>
               )}
             </p>
@@ -435,8 +435,8 @@ function App() {
     ? "Check the cable before joining. The test plays two tones into the virtual mic."
     : route === "preview"
       ? model === "qwen"
-        ? "Use headphones. Speak one clear sentence and allow time for Qwen to generate audio."
-        : "Use headphones. Your translated voice plays after each pause."
+        ? "Use headphones. Qwen reads your translation as captions appear."
+        : "Use headphones. Your translated voice plays in phrases."
       : route === "off"
         ? "Live captions only. The mic test still plays a voice preview."
         : "Custom output sends translated speech to the selected device only.";
@@ -478,7 +478,7 @@ function App() {
                 ? "Listening to both sources. Captions only."
                 : meeting
                   ? "Live · Your translated voice goes only to CABLE Output."
-                  : "Listening to both sources. Pause to hear your translated voice."),
+                  : "Listening to both sources. You can keep speaking."),
         finished: "Finishing…",
       }[status.phase];
   const replay =

@@ -6,6 +6,7 @@ import queue
 import re
 import sys
 import threading
+import time
 from collections import deque
 from pathlib import Path
 
@@ -98,10 +99,134 @@ class Pipeline:
         )
         return "".join(s.text for s in segments if s.avg_logprob > -1.1).strip()
 
+    def timed_words(self, audio, language):
+        segments, _ = self.asr.transcribe(
+            audio, language=language, task="transcribe", temperature=0,
+            beam_size=3, condition_on_previous_text=False, word_timestamps=True,
+            vad_filter=False, suppress_blank=True,
+        )
+        return [word for segment in segments if segment.avg_logprob > -1.1
+                for word in segment.words or []]
+
+
+def next_word(words, boundary, previous):
+    """Skip previously published words in the overlap, allowing for timing drift."""
+    if not boundary:
+        return 0
+    def key(word):
+        return re.sub(r"[^\w]", "", word.casefold())
+    old = [key(w) for w in previous]
+    hits = []
+    for i, word in enumerate(words):
+        delta = abs(word.end - boundary)
+        if delta > 0.36:
+            continue
+        match = 0
+        for a, b in zip(reversed(old), reversed(words[:i + 1])):
+            if not a or a != key(b.word):
+                break
+            match += 1
+        if match:
+            hits.append((match, -delta, i + 1))
+    if hits:
+        return max(hits)[2]
+    return next((i for i, w in enumerate(words) if (w.start + w.end) / 2 > boundary), len(words))
+
+
+_japanese = threading.local()
+
+
+def japanese_breaks(text):
+    # Whisper's timestamps can be per character for Japanese. Intersect those
+    # positions with actual dictionary tokens, keeping words such as 少し intact.
+    if not hasattr(_japanese, "tokenizer"):
+        from sudachipy import dictionary
+        _japanese.tokenizer = dictionary.Dictionary().tokenizer()
+    return {token.end(): token.part_of_speech()[0]
+            for token in _japanese.tokenizer.tokenize(text)}
+
+
+def clause_end(words, start, duration, language):
+    """Retain unfinished words and use following speech to choose a clause boundary."""
+    choices = []
+    # A series of early commas must not cause unbounded growth of the
+    # uncommitted suffix. Prefer a later boundary when we already have context.
+    earliest = max(start + 1.15, duration - 4.5)
+    sentence = "".join(w.word for w in words)
+    boundaries = japanese_breaks(sentence) if language == "ja" else {}
+    offset = 0
+    for i in range(1, len(words)):
+        left, right = words[i - 1], words[i]
+        offset += len(left.word)
+        if left.end < earliest or left.end > duration - 0.32:
+            continue
+        if language == "en" and not right.word.startswith(" "):
+            continue
+        if language == "ja" and (offset not in boundaries or right.word.startswith(("。", "、", "！", "？"))):
+            continue
+        punctuation = left.word.rstrip().endswith((".", "!", "?", "。", "？", "！"))
+        comma = left.word.rstrip().endswith((",", ";", "、", "，"))
+        restart = language == "en" and right.word.strip().lower() in {
+            "and", "but", "then", "now", "because", "so", "please", "can", "we", "i", "they", "you"
+        }
+        gap = min(0.35, max(0, right.start - left.end))
+        score = 5 * punctuation + 2 * comma + 1.3 * restart + 5 * gap
+        if language == "ja":
+            if sentence[:offset].rstrip().endswith(("ます", "です", "ました", "ません", "でした",
+                                                  "ください", "ましょう", "ますか", "ですか")):
+                score += 3.5
+            elif boundaries[offset] == "助詞" and duration - start >= 5.8:
+                score += 1
+        if score or duration - start >= 5.8:
+            choices.append((score - abs(left.end - start - 3.4) * 0.6, i))
+    return max(choices)[1] if choices else 0
+
+
+def live_result(pipeline, language, phrase, context):
+    """Speculative work is pure. Install its new context only after pause confirmation."""
+    if not phrase.more and context is None:
+        text, translation = pipeline.recognize_and_translate(phrase.audio, language)
+        return (text, translation, phrase.audio, text), None
+    audio = phrase.audio
+    boundary, previous = 0, []
+    if context is not None:
+        tail, boundary, previous = context
+        audio = np.concatenate((tail, audio))
+    duration = len(audio) / RATE
+    words = pipeline.timed_words(audio, language)
+    words = words[next_word(words, boundary, previous):]
+    cut = clause_end(words, boundary, duration, language) if phrase.more else len(words)
+    carry = None
+    if phrase.more:
+        if not cut:
+            if duration < 9:
+                return None, (audio, boundary, previous)
+            # Bound retained audio even for noise or unusable word timestamps.
+            cut = len(words)
+        if cut and words[cut-1].end > boundary and words[cut-1].end >= duration - 6:
+            end = min(duration, float(words[cut-1].end))
+            begin = max(0, round((end - 1.6) * RATE))
+            carry = (audio[begin:].copy(), end - begin / RATE, [w.word for w in words[max(0, cut-8):cut]])
+    if not cut:
+        return None, carry
+    committed = words[:cut]
+    text = "".join(w.word for w in committed).strip()
+    if not text:
+        return None, carry
+    source = meeting_terms(text) if language == "en" else text
+    translation = pipeline.translate[language](source)
+    # Match reference words and sound, without feeding a whole monologue into Qwen.
+    reference = [w for w in committed if w.end <= boundary + 3.8] or committed[:1]
+    stop = min(len(audio), round((reference[-1].end + 0.04) * RATE))
+    start = max(0, round((boundary - 0.04) * RATE))
+    clip = audio[start:stop]
+    return (text, translation, clip, "".join(w.word for w in reference).strip()), carry
+
 
 class Phrase:
     """Recognition may run during a pause. Publish only after it is confirmed."""
-    def __init__(self, frames):
+    def __init__(self, frames, more=False):
+        self.more = more
         self.audio = np.concatenate(frames)
         self.decided = threading.Event()
         self.cancelled = False
@@ -115,6 +240,7 @@ class Segmenter:
     """Independent recurrent Silero state for one speaker. A pause commits a phrase."""
     def __init__(self, early=False):
         self.early = early
+        self.continuing = False
         self.candidate = None
         self.vad = get_vad_model().session
         self.h = np.zeros((1, 1, 128), dtype=np.float32)
@@ -137,7 +263,7 @@ class Segmenter:
         for block, score in zip(context, scores.reshape(-1)):
             frame = block[64:]
             speech = score >= (0.32 if self.frames else 0.54)
-            if not self.frames:
+            if not self.frames and not self.continuing:
                 if not speech:
                     self.lead.append(frame)
                     continue
@@ -150,18 +276,21 @@ class Segmenter:
                 # The speaker continued. Keep all frames for the longer phrase.
                 self.candidate.decide(cancelled=True)
                 self.candidate = None
-            if self.early and self.quiet == 3 and self.voiced >= 5:
+            if self.early and self.quiet == 3 and (self.voiced >= 5 or self.continuing):
                 self.candidate = Phrase(self.frames)
                 yield self.candidate
-            # Prefer a breath over a mid-word cut. Bound continuous speech to 8 s.
-            if self.quiet >= 7 or (len(self.frames) >= 96 and self.quiet >= 5) or len(self.frames) >= 250:
+            # Transport boundaries are not transcription boundaries. Always
+            # flush the final tail, even if only one word followed a window.
+            paused = self.quiet >= 10
+            if paused or (len(self.frames) >= 112 and speech):
                 if self.candidate is not None:
                     self.candidate.decide()
                     self.candidate = None
-                elif self.voiced >= 5:
-                    phrase = Phrase(self.frames)
+                elif self.voiced >= 5 or self.continuing:
+                    phrase = Phrase(self.frames, more=not paused)
                     phrase.decide()
                     yield phrase
+                self.continuing = not paused
                 self.frames.clear()
                 self.quiet = self.voiced = 0
 
@@ -199,8 +328,9 @@ def main(folder, language, speak=True, model="openvoice"):
     pipeline = Pipeline(folder)
     languages = [language, "ja" if language == "en" else "en"]
     segments = [Segmenter(early=pipeline.asr.model.device == "cuda") for _ in range(2)]
-    pending = queue.Queue(maxsize=5)
-    voices = queue.Queue(maxsize=1 if model == "qwen" else 2) if speak else None
+    contexts = [None, None]
+    pending = queue.Queue(maxsize=12)
+    voices = queue.Queue(maxsize=10) if speak else None
     voice_thread = None
     if speak:
         warmed = threading.Event()
@@ -223,18 +353,22 @@ def main(folder, language, speak=True, model="openvoice"):
         if phrase.cancelled:
             continue
         lang = languages[source]
-        audio = phrase.audio
-        text, translation = pipeline.recognize_and_translate(audio, lang)
+        result, carry = live_result(pipeline, lang, phrase, contexts[source])
         if not phrase.decided.wait(timeout=1.0) or phrase.cancelled:
             continue
+        continuous = phrase.more or contexts[source] is not None
+        contexts[source] = carry
+        if result is None:
+            continue
+        text, translation, audio, reference_text = result
         if translation:
             emit(event="caption", source=source, text=text, translation=translation)
             # Only the wearer's mic can drive outgoing speech or update their voice.
             if source == 0 and voice_thread is not None and voice_thread.is_alive():
                 try:
-                    voices.put_nowait((translation, audio, text))
+                    voices.put_nowait((translation, audio, reference_text, continuous, time.monotonic()))
                 except queue.Full:
-                    emit(event="warning", message="Voice busy. Skipped one phrase. Pause between sentences.")
+                    emit(event="warning", message="Speech queue full. One phrase is available in captions only.")
 
 
 def resample(samples, rate, target):
@@ -397,6 +531,29 @@ def live_voice(voice, language, translation, audio, text):
         raise ValueError("Silent Qwen output")
 
 
+def speech_parts(text, language):
+    """Bound individual voice prompts without changing the full caption."""
+    limit = 38 if language == "en" else 105  # target Japanese / English
+    text = text.strip()
+    while len(text) > limit:
+        window = text[:limit]
+        end = max((m.end() for m in re.finditer(r"[。！？!?]|\.(?=\s)", window)), default=0)
+        if not end:
+            end = max((m.end() for m in re.finditer(r"[、，,;；]|\s", window)), default=0)
+        if not end:
+            if language == "en":
+                breaks = japanese_breaks(text)
+                choices = [i for i in breaks if i <= limit]
+                end = max(choices, key=lambda i: (i >= limit // 2 and breaks[i] == "助詞", i),
+                          default=limit)
+            else:
+                end = limit
+        yield text[:end].strip()
+        text = text[end:].lstrip()
+    if text:
+        yield text
+
+
 def voice_worker(jobs, folder, language, model, warmed):
     # Capture CUDA graphs here, on the same thread used for live inference.
     try:
@@ -406,19 +563,33 @@ def voice_worker(jobs, folder, language, model, warmed):
         return
     finally:
         warmed.set()
+    playback_end = 0.0
     while True:
-        translation, audio, text = jobs.get()
+        translation, audio, text, continuous, queued = jobs.get()
+        if model == "qwen":
+            voice.continuous = continuous or max(time.monotonic(), playback_end) - queued > 0.7
         try:
             emit(event="generating", active=True)
-            if model == "qwen" and voice.steps and voice.wave:
-                for samples in live_voice(voice, language, translation, audio, text):
-                    emit(event="voice", audio=samples.tolist())
-            else:
-                samples = synthesize(voice, model, language, translation, audio, text)
-                emit(event="voice", audio=samples.tolist())
-        except Exception:
-            logging.exception("Voice inference error")
-            emit(event="warning", message="Voice generation failed. Try a short, clear sentence.")
+            parts = speech_parts(translation, language) if model == "qwen" else [translation]
+            for part in parts:
+                try:
+                    if model == "qwen" and voice.steps and voice.wave:
+                        for samples in live_voice(voice, language, part, audio, text):
+                            # Bound the native playback queue without discarding
+                            # middle chunks or blocking recognition.
+                            ahead = playback_end - time.monotonic()
+                            if ahead > 1.6:
+                                time.sleep(ahead - 1.6)
+                            emit(event="voice", audio=samples.tolist())
+                            playback_end = max(playback_end, time.monotonic()) + len(samples) / RATE
+                    else:
+                        samples = synthesize(voice, model, language, part, audio, text)
+                        emit(event="voice", audio=samples.tolist())
+                except Exception as exc:
+                    logging.exception("Voice inference error")
+                    reason = ("Audio was cut short at the voice limit" if isinstance(exc, TimeoutError)
+                              else "Voice generation failed")
+                    emit(event="warning", message=reason + ". Continuing with the next phrase.")
         finally:
             emit(event="generating", active=False)
 
