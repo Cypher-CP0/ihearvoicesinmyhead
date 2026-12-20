@@ -9,12 +9,20 @@ class LambdaTranslation:
         self.client = client
 
     @staticmethod
-    def connect():
+    def connect(*, sam=False):
         sdk = Path(sys.prefix).parent / "aws-sdk"
         if sdk.is_dir():
             sys.path.insert(0, str(sdk))
         import boto3
         from botocore.config import Config
+        if sam:
+            from botocore import UNSIGNED
+            config = Config(signature_version=UNSIGNED, proxies={}, connect_timeout=2,
+                            read_timeout=95, ignore_configured_endpoint_urls=True,
+                            retries={"total_max_attempts": 1})
+            client = boto3.Session().client("lambda", region_name="us-east-1",
+                                            endpoint_url="http://127.0.0.1:3001", config=config)
+            return LambdaTranslation(client)
         session = boto3.Session()
         if not session.region_name or not session.get_credentials():
             raise RuntimeError("Missing AWS session")

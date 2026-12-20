@@ -15,6 +15,15 @@ from quickmt import Translator
 
 
 class CloudTest(unittest.TestCase):
+    def test_sam_uses_loopback_even_if_an_endpoint_is_configured(self):
+        from botocore import UNSIGNED
+        with patch.dict(os.environ, {"AWS_ENDPOINT_URL": "https://example.invalid",
+                                     "AWS_EC2_METADATA_DISABLED": "true"}):
+            client = LambdaTranslation.connect(sam=True).client
+        self.assertEqual(client.meta.endpoint_url, "http://127.0.0.1:3001")
+        self.assertEqual(client.meta.config.signature_version, UNSIGNED)
+        self.assertEqual(client.meta.config.proxies, {})
+
     def test_private_request_contains_text_only(self):
         client = Mock()
         client.invoke.return_value = {"StatusCode": 200, "Payload": io.BytesIO(b'{"translation":"hello"}')}

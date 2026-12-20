@@ -2,7 +2,9 @@
 
 English ↔ Japanese voice translation and subtitles for Windows x64. Relay translates both sides of a meeting on screen. It speaks only your microphone’s translation, using your own recent speech to approximate your voice. Expect a delay after each phrase and some differences in pitch, accent and expression.
 
-Relay runs offline by default. The optional **Qwen3 + AWS text** mode sends confirmed transcript text from both channels to your private AWS Lambda function during live sessions. Speech recognition, mic tests and voice synthesis remain local. Get participant consent before enabling it. See the [AWS deployment instructions](desktop/aws/README.md).
+Relay runs offline by default. **Qwen3 + SAM local** sends text to a QuickMT Lambda function running in Docker on this PC for both mic tests and live sessions. See the [local demo setup](desktop/aws/README.md#local-demo-with-aws-sam-cli).
+
+The separate **Qwen3 + AWS text** mode sends confirmed transcript text from both channels to your private AWS Lambda function during live sessions. Speech recognition, mic tests and voice synthesis remain local. Get participant consent before enabling it. See the [cloud deployment instructions](desktop/aws/README.md#private-lambda-translation).
 
 ## Use
 

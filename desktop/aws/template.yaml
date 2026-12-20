@@ -1,0 +1,17 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Resources:
+  RelayQuickMT:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: relay-quickmt
+      CodeUri: runtime/
+      Runtime: python3.12
+      Architectures: [x86_64]
+      Handler: handler.translate
+      MemorySize: 3072
+      Timeout: 90
+      Environment:
+        Variables:
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '2'

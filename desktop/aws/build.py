@@ -1,6 +1,8 @@
 """Build a Python 3.12 x86_64 Lambda archive on Windows or Linux."""
 import argparse
 import hashlib
+import json
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -37,11 +39,36 @@ def package(dest, wheels):
     print(dest.name, dest.stat().st_size, "bytes")
 
 
+def stage_local(archive, models):
+    """Stage a local-only SAM code directory beside the Linux archive."""
+    sys.path.insert(0, str(HERE.parent))
+    from download_models import digest
+
+    runtime = archive.parent / "runtime"
+    manifest = json.loads((HERE.parent / "models.json").read_text(encoding="utf-8"))
+    for name in ("quickmt-en-ja", "quickmt-ja-en"):
+        target = runtime / name
+        target.mkdir(parents=True, exist_ok=True)
+        for filename, checksum in manifest["quickmt/" + name]["files"].items():
+            source = models / name / filename
+            if not source.is_file() or digest(source, checksum) != checksum:
+                raise ValueError(f"Run speech setup to restore {source}")
+            shutil.copyfile(source, target / filename)
+    with ZipFile(archive) as package_file:
+        package_file.extractall(runtime)
+    for name in ("template.yaml", "Start Relay SAM.cmd"):
+        if archive.parent.resolve() != HERE:
+            shutil.copyfile(HERE / name, archive.parent / name)
+    print("SAM template ready in", archive.parent)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("output", type=Path)
     parser.add_argument("--wheels", type=Path)
+    parser.add_argument("--local-models", type=Path, help="Include verified QuickMT files for SAM local")
     args = parser.parse_args()
+    args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         if not args.wheels:
             subprocess.run([sys.executable, "-m", "pip", "download", "--only-binary=:all:",
@@ -50,3 +77,5 @@ if __name__ == "__main__":
                             "--python-version", "312", "--implementation", "cp", "--abi", "cp312",
                             "--dest", tmp, *PINS], check=True)
         package(args.output, args.wheels or Path(tmp))
+    if args.local_models:
+        stage_local(args.output, args.local_models)

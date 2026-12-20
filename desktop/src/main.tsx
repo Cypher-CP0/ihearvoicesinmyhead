@@ -55,6 +55,7 @@ function Captions() {
   const [japanese, setJapanese] = useState(false);
   const [error, setError] = useState("");
   const [meeting, setMeeting] = useState(false);
+  const [samLocal, setSamLocal] = useState(false);
   const [listening, setListening] = useState(false);
   const [speaking, setSpeaking] = useState(false);
   const [generating, setGenerating] = useState(false);
@@ -72,6 +73,7 @@ function Captions() {
         const status = await invoke<{
           phase: string;
           cable_db: number | null;
+          sam_local: boolean;
           speaking: boolean;
           generating: boolean;
           warning: string | null;
@@ -82,6 +84,7 @@ function Captions() {
         if (closed) return;
         if (!status || status.phase === "finished") return;
         setMeeting(status.cable_db != null);
+        setSamLocal(status.sam_local);
         setListening(status.phase === "listening");
         setSpeaking(status.speaking);
         setGenerating(status.generating);
@@ -105,6 +108,7 @@ function Captions() {
     <main className="preview">
       <header data-tauri-drag-region>
         <DotsSixVertical size={20} />
+        {samLocal && listening && !warning && "AWS SAM local · "}
         {warning ||
           (listening
             ? speaking
@@ -275,6 +279,7 @@ function App() {
     localStorage.getItem("voiceModel") === "openvoice" ? "openvoice" : "qwen",
   );
   const cloud = model === "qwenaws";
+  const sam = model === "qwensam";
   const [route, setRoute] = useState("preview");
   const [verified, setVerified] = useState(false);
   const meeting = route === "meeting";
@@ -413,7 +418,7 @@ function App() {
         output,
         japanese,
         mode: target,
-        model: target === "captions" && route === "off" && !cloud ? "openvoice" : model,
+        model: target === "captions" && route === "off" && !cloud && !sam ? "openvoice" : model,
         voice: useCable
           ? { kind: "meeting", device: send!.id, microphone: receive!.id }
           : target !== "captions"
@@ -441,8 +446,11 @@ function App() {
       : route === "off"
         ? "Live captions only. The mic test still plays a voice preview."
         : "Custom output sends translated speech to the selected device only.";
+  const idleHint = cloud
+    ? "Live mode sends both transcripts to AWS Lambda. Get consent first. Mic tests stay local."
+    : message || guidance;
   const hint = !mode
-    ? cloud ? "Live mode sends both transcripts to AWS Lambda. Get consent first. Mic tests stay local." : message || guidance
+    ? idleHint
     : {
         loading:
           mode === "cable"
@@ -508,7 +516,7 @@ function App() {
         Relay
         <span>
           <ShieldCheck size={17} />
-          {cloud && !testing ? "AWS text · Local audio" : "Local processing"}
+          {sam ? "AWS SAM local" : cloud && !testing ? "AWS text · Local audio" : "Local processing"}
         </span>
       </header>
       <div className="mode-row">
@@ -600,7 +608,8 @@ function App() {
                 value={model}
                 onChange={(e) => {
                   setModel(e.target.value);
-                  if (e.target.value !== "qwenaws") localStorage.setItem("voiceModel", e.target.value);
+                  if (["qwen", "openvoice"].includes(e.target.value))
+                    localStorage.setItem("voiceModel", e.target.value);
                   setMessage("");
                   setError("");
                   setResult(null);
@@ -608,6 +617,7 @@ function App() {
               >
                 <option value="qwen">Qwen3-TTS</option>
                 <option value="openvoice">OpenVoice</option>
+                <option value="qwensam">Qwen3 + SAM local</option>
                 <option value="qwenaws">Qwen3 + AWS text</option>
               </select>
               <CaretDown size={15} />

@@ -318,19 +318,24 @@ def capture(segments, pending):
         pending.put(None)
 
 
-def main(folder, language, speak=True, model="openvoice", cloud=False):
+SAM_ERROR = "Local AWS SAM unavailable. Start Relay SAM on port 3001 and check Docker and the SDK."
+
+
+def main(folder, language, speak=True, model="openvoice", backend="local"):
     remote = None
-    if cloud:
+    sam = backend == "sam"
+    if backend in ("aws", "sam"):
         try:
-            remote = LambdaTranslation.connect()
+            remote = LambdaTranslation.connect(sam=sam)
             # Initialize both models before opening the microphone.
             remote("en", "Hello")
             remote("ja", "こんにちは")
         except Exception:
-            emit(event="error", message="AWS translation unavailable. Check the SDK, sign-in, region and Lambda deployment.")
+            emit(event="error", message=SAM_ERROR if sam else
+                 "AWS translation unavailable. Check the SDK, sign-in, region and Lambda deployment.")
             return
-    pipeline = Pipeline(folder, () if cloud else ("en", "ja"))
-    if cloud:
+    pipeline = Pipeline(folder, () if remote else ("en", "ja"))
+    if remote:
         # Keep speculative recognition local until the pause is confirmed.
         pipeline.translate = {"en": str, "ja": str}
     languages = [language, "ja" if language == "en" else "en"]
@@ -372,7 +377,8 @@ def main(folder, language, speak=True, model="openvoice", cloud=False):
             try:
                 translation = remote(lang, translation)
             except Exception:
-                emit(event="error", message="AWS translation interrupted. Check your connection or choose local translation.")
+                emit(event="error", message=SAM_ERROR if sam else
+                     "AWS translation interrupted. Check your connection or choose local translation.")
                 return
         if translation:
             emit(event="caption", source=source, text=text, translation=translation)
@@ -607,24 +613,36 @@ def voice_worker(jobs, folder, language, model, warmed):
             emit(event="generating", active=False)
 
 
-def replay(folder, language, model):
+def replay(folder, language, model, sam=False):
     emit(event="ready")
     clip = np.frombuffer(sys.stdin.buffer.read(), dtype="<i2").astype(np.float32) / 32768
     spans = get_speech_timestamps(clip, VadOptions(min_speech_duration_ms=150))
     if not spans:
         emit(event="error", message="No speech detected. Try a short sentence during the countdown.")
         return
-    pipeline = Pipeline(folder, [language])
+    pipeline = Pipeline(folder, () if sam else [language])
     audio = clip[spans[0]["start"]:spans[-1]["end"]]
-    text, translation = pipeline.recognize_and_translate(audio, language)
+    if sam:
+        try:
+            remote = LambdaTranslation.connect(sam=True)
+            pipeline.translate[language] = lambda text: remote(language, text)
+            text, translation = pipeline.recognize_and_translate(audio, language)
+        except Exception:
+            emit(event="error", message=SAM_ERROR)
+            return
+    else:
+        text, translation = pipeline.recognize_and_translate(audio, language)
+    # Replay has finished recognizing the entire clip. Release Whisper and
+    # translation resources before loading the voice model on the same GPU.
+    del pipeline
     if not translation:
         emit(event="error", message="Could not translate the clip. Check ‘I speak’ and try again.")
         return
     try:
         voice = load_voice(folder, language, model)
         samples = synthesize(voice, model, language, translation, audio, text)
-    except Exception:
-        emit(event="error", message="Voice matching failed. Run setup_speech.py and check the voice files.")
+    except Exception as exc:
+        emit(event="error", message=f"Voice matching failed ({type(exc).__name__}). Check memory and voice files.")
         return
     emit(event="replay", text=text, translation=translation, audio=samples.tolist())
 
@@ -633,10 +651,11 @@ if __name__ == "__main__":
     try:
         mode = sys.argv[3] if len(sys.argv) > 3 else "live"
         model = sys.argv[4] if len(sys.argv) > 4 else "openvoice"
+        backend = sys.argv[5] if len(sys.argv) > 5 else "local"
         if mode == "replay":
-            replay(Path(sys.argv[1]), sys.argv[2], model)
+            replay(Path(sys.argv[1]), sys.argv[2], model, backend == "sam")
         else:
-            main(Path(sys.argv[1]), sys.argv[2], mode != "captions", model, sys.argv[5:6] == ["aws"])
+            main(Path(sys.argv[1]), sys.argv[2], mode != "captions", model, backend)
     except Exception as exc:
         emit(event="error", message=f"Local model error ({type(exc).__name__}). Check the speech files.")
         raise

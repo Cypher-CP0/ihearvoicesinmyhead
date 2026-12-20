@@ -1,3 +1,24 @@
+# Local demo with AWS SAM CLI
+
+Relay sends English and Japanese text to the Lambda Invoke API on `127.0.0.1:3001`. AWS SAM CLI runs QuickMT inside a local Linux container. Whisper, speaker matching and Qwen run in the Windows speech worker. SAM calls are unsigned and the SDK bypasses proxies. A local connection failure stops the session.
+
+On Windows, start Docker Desktop in Linux container mode. Run these commands once from `desktop` after installing Relay's speech models. Adjust the speech directory for a portable build. The preparation script verifies the two QuickMT model sets and copies them into the local runtime directory. Allow about 1 GB for that directory plus Docker and CLI storage.
+
+```powershell
+py -3.12 -m venv sam-cli
+.\sam-cli\Scripts\python.exe -m pip install aws-sam-cli==1.175.0
+.\speech\engine\Scripts\python.exe -m pip install --only-binary=:all: --target .\speech\aws-sdk "boto3[crt]==1.45.5"
+docker pull public.ecr.aws/lambda/python:3.12-x86_64
+.\speech\engine\Scripts\python.exe -B aws\build.py .\Relay-SAM\relay-quickmt.zip --local-models .\speech
+```
+
+1. Open **Relay-SAM → Start Relay SAM.cmd**. Wait for the local Lambda service on port 3001. Leave the window open for the demo.
+2. Open Relay, select **Qwen3 + SAM local** and **Local preview**, then **Start live translation**. The first two requests warm both models. Wait for the subtitle overlay to show **AWS SAM local**.
+3. Say “Can you hear me clearly?” and show the English caption, Japanese translation and spoken response. The SAM window prints the direction, character count and invocation status. The four-second translated mic test uses the same function.
+4. Stop Relay and press Ctrl+C in the SAM window to stop the local service.
+
+For an integration test with synthetic audio, set `RELAY_TEST_MODELS` to the speech directory and `RELAY_TEST_PCM` to a short 16 kHz mono signed 16-bit English PCM sample. Run `cargo test --locked --manifest-path src-tauri/Cargo.toml sam_ -- --ignored --test-threads=1 --nocapture` with SAM running.
+
 # Private Lambda translation
 
 Select **Qwen3 + AWS text** only after deploying the function. This option resets to local on launch. It sends text from both sides of a live session over the authenticated AWS SDK. Audio, speaker matching, and the four-second microphone test stay on Windows. Close unrelated audio sources and get consent from participants first. Local modes work without any AWS account.

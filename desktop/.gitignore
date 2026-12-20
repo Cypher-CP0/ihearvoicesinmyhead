@@ -1,5 +1,8 @@
 node_modules/
 speech/
+Relay-SAM/
+sam-cli/
+.aws-sam/
 __pycache__/
 dist/
 src-tauri/target/

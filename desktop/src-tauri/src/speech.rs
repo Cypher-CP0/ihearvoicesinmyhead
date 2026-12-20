@@ -69,6 +69,7 @@ const STOPPED: &str =
 pub enum VoiceModel {
     Qwen,
     QwenAws,
+    QwenSam,
     OpenVoice,
 }
 
@@ -169,16 +170,14 @@ impl Engine {
                 WorkerMode::Captions => "captions",
             })
             .arg(match model {
-                VoiceModel::Qwen | VoiceModel::QwenAws => "qwen",
+                VoiceModel::Qwen | VoiceModel::QwenAws | VoiceModel::QwenSam => "qwen",
                 VoiceModel::OpenVoice => "openvoice",
             })
-            .arg(
-                if matches!(model, VoiceModel::QwenAws) && !matches!(mode, WorkerMode::Replay(_)) {
-                    "aws"
-                } else {
-                    "local"
-                },
-            )
+            .arg(match model {
+                VoiceModel::QwenSam => "sam",
+                VoiceModel::QwenAws if !matches!(mode, WorkerMode::Replay(_)) => "aws",
+                _ => "local",
+            })
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -306,6 +305,10 @@ mod tests {
     #[test]
     #[ignore = "requires Qwen3-TTS and a short English mic sample"]
     fn qwen_replay() {
+        check_qwen_replay(VoiceModel::Qwen);
+    }
+
+    fn check_qwen_replay(model: VoiceModel) {
         let root = std::env::var_os("RELAY_TEST_MODELS")
             .map(PathBuf::from)
             .unwrap_or_else(|| assets().unwrap());
@@ -315,10 +318,16 @@ mod tests {
             .map(|b| i16::from_le_bytes([b[0], b[1]]))
             .collect();
         clip.resize(4 * crate::pcm::RATE as usize, 0);
-        let result = Engine::replay(&root, clip.clone(), false, VoiceModel::Qwen, || false)
+        let result = Engine::replay(&root, clip.clone(), false, model, || false)
             .unwrap()
             .unwrap();
-        assert!(!result.translation.is_empty());
+        assert!(!result.text.is_empty());
+        assert!(
+            result
+                .translation
+                .chars()
+                .any(|c| matches!(c, 'ぁ'..='ヿ'|'一'..='鿿'))
+        );
         assert_ne!(result.audio, clip);
         assert!(result.audio.iter().any(|s| s.unsigned_abs() > 100));
     }
@@ -333,6 +342,18 @@ mod tests {
     #[ignore = "requires installed Qwen models and an English 16 kHz PCM speech clip"]
     fn qwen_live() {
         check_live(VoiceModel::Qwen, false);
+    }
+
+    #[test]
+    #[ignore = "requires SAM local on port 3001, Qwen models and an English PCM clip"]
+    fn sam_live() {
+        check_live(VoiceModel::QwenSam, false);
+    }
+
+    #[test]
+    #[ignore = "requires SAM local on port 3001, Qwen models and an English PCM clip"]
+    fn sam_replay() {
+        check_qwen_replay(VoiceModel::QwenSam);
     }
 
     #[test]
