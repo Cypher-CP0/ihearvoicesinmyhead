@@ -282,7 +282,10 @@ class Segmenter:
             # Transport boundaries are not transcription boundaries. Always
             # flush the final tail, even if only one word followed a window.
             paused = self.quiet >= 10
-            if paused or (len(self.frames) >= 112 and speech):
+            # Look for the first complete clause sooner. Later passes keep
+            # their larger stride to leave GPU time for voice generation.
+            stride = 112 if self.continuing else 80  # 32 ms per VAD frame
+            if paused or (len(self.frames) >= stride and speech):
                 if self.candidate is not None:
                     self.candidate.decide()
                     self.candidate = None

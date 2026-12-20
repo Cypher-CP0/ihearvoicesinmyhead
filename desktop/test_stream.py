@@ -28,15 +28,30 @@ class LiveTests(unittest.TestCase):
     def test_continuous_window_flushes_even_a_one_frame_tail(self):
         with patch.object(engine, "get_vad_model"):
             segment = engine.Segmenter(early=True)
-        scores = np.array([1] * 113 + [0] * 12)
+        scores = np.array([1] * 193 + [0] * 12)
         segment.vad.run.return_value = scores, segment.h, segment.c
         audio = np.arange(len(scores) * 512, dtype=np.float32)
-        first, final = segment.feed(audio)
-        self.assertTrue(first.more)
+        first, second, final = segment.feed(audio)
+        self.assertEqual(len(first.audio), 80 * 512)
+        self.assertEqual(len(second.audio), 112 * 512)
+        self.assertTrue(first.more and second.more)
         self.assertFalse(final.more)
         self.assertTrue(final.decided.is_set())
         self.assertFalse(final.cancelled)
-        np.testing.assert_array_equal(np.concatenate([first.audio, final.audio]), audio[:116 * 512])
+        np.testing.assert_array_equal(np.concatenate([first.audio, second.audio, final.audio]), audio[:196 * 512])
+
+    def test_early_pass_keeps_audio_if_no_clause_is_ready(self):
+        audio = np.ones(80 * 512, np.float32)
+        phrase = engine.Phrase([audio], more=True)
+        pipeline = Mock()
+        pipeline.timed_words.return_value = [
+            SimpleNamespace(start=0, end=1.5, word=" The"),
+            SimpleNamespace(start=1.5, end=2.5, word=" speaker"),
+        ]
+        result, context = engine.live_result(pipeline, "en", phrase, None)
+        self.assertIsNone(result)
+        np.testing.assert_array_equal(context[0], audio)
+        self.assertEqual(context[1], 0)
 
     def test_partial_word_is_redecoded_and_context_is_not_repeated(self):
         def word(start, end, text):
