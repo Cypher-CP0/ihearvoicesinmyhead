@@ -51,14 +51,18 @@ if "Translator" not in globals():
     LambdaTranslation = runpy.run_path(str(Path(__file__).with_name("aws_client.py")))["LambdaTranslation"]
 
 
-def load_asr(folder):
+def load_asr(folder, share_gpu=False):
     path = str(folder / "faster-whisper-small")
     cuda = Path(sys.prefix) / "Lib/site-packages/nvidia/cublas/bin"
     if (cuda / "cublas64_12.dll").is_file() and ctranslate2.get_cuda_device_count():
         try:
             os.environ["PATH"] = str(cuda) + os.pathsep + os.environ.get("PATH", "")
             with os.add_dll_directory(str(cuda)):
-                model = WhisperModel(path, device="cuda", compute_type="float16",
+                # Leave headroom for Qwen's streaming decoder on small GPUs.
+                precision = "float16"
+                if share_gpu and "int8_float16" in ctranslate2.get_supported_compute_types("cuda"):
+                    precision = "int8_float16"
+                model = WhisperModel(path, device="cuda", compute_type=precision,
                                      local_files_only=True)
                 # Trigger library loading before opening the microphone.
                 model.encode(np.zeros((80, 3000), dtype=np.float32))
@@ -70,8 +74,8 @@ def load_asr(folder):
 
 
 class Pipeline:
-    def __init__(self, folder, languages=("en", "ja")):
-        self.asr = load_asr(folder)
+    def __init__(self, folder, languages=("en", "ja"), share_gpu=False):
+        self.asr = load_asr(folder, share_gpu)
         models = {"en": "quickmt-en-ja", "ja": "quickmt-ja-en"}
         self.translate = {lang: Translator(folder / models[lang]) for lang in languages}
 
@@ -117,11 +121,14 @@ def next_word(words, boundary, previous):
             if not a or a != key(b.word):
                 break
             match += 1
-        if match:
+        # A single matching word beginning at the boundary can be the
+        # speaker repeating it, even when Whisper merged the older words.
+        if match and (match > 1 or word.start < boundary):
             hits.append((match, -delta, i + 1))
     if hits:
         return max(hits)[2]
-    return next((i for i, w in enumerate(words) if (w.start + w.end) / 2 > boundary), len(words))
+    return next((i for i, w in enumerate(words)
+                 if w.end > boundary + 0.12 or (w.start + w.end) / 2 > boundary), len(words))
 
 
 _japanese = threading.local()
@@ -157,11 +164,25 @@ def clause_end(words, start, duration, language):
             continue
         punctuation = left.word.rstrip().endswith((".", "!", "?", "。", "？", "！"))
         comma = left.word.rstrip().endswith((",", ";", "、", "，"))
-        restart = language == "en" and right.word.strip().lower() in {
-            "and", "but", "then", "now", "because", "so", "please", "can", "we", "i", "they", "you"
+        following = right.word.strip().lower()
+        restart = language == "en" and following in {
+            "and", "but", "then", "now", "because", "so", "please", "we", "i", "they", "you"
         }
         gap = min(0.35, max(0, right.start - left.end))
         score = 5 * punctuation + 2 * comma + 1.3 * restart + 5 * gap
+        if language == "en" and following in {"and", "but", "because"}:
+            score += 1.2
+        if language == "en" and left.word.strip().lower() in {
+            "a", "an", "the", "to", "of", "for", "with", "in", "on", "about",
+            "what", "when", "who", "where", "how", "which", "why", "because",
+            "if", "that", "whether", "and", "or", "but", "can", "will", "should",
+            "i", "we", "they", "you", "he", "she", "it", "everyone",
+        }:
+            # "what we did" and "because I ..." need the following subject.
+            # Only consider this split as a last resort in a long window.
+            if duration - start < 5.8:
+                continue
+            score -= 4
         if language == "ja":
             if sentence[:offset].rstrip().endswith(("ます", "です", "ました", "ません", "でした",
                                                   "ください", "ましょう", "ますか", "ですか")):
@@ -192,8 +213,10 @@ def live_result(pipeline, language, phrase, context):
         if not cut:
             if duration < 9:
                 return None, (audio, boundary, previous)
-            # Bound retained audio even for noise or unusable word timestamps.
-            cut = len(words)
+            # Never finalize a partial last word just to bound the window.
+            # Retry recent speech if recognition was empty or timestamps stale.
+            carry = (audio[-6 * RATE:].copy(), 0, [])
+            cut = sum(w.end <= duration - 6 for w in words)
         if cut and words[cut-1].end > boundary and words[cut-1].end >= duration - 6:
             end = min(duration, float(words[cut-1].end))
             begin = max(0, round((end - 1.6) * RATE))
@@ -218,6 +241,7 @@ class Phrase:
     """Recognition may run during a pause. Publish only after it is confirmed."""
     def __init__(self, frames, more=False):
         self.more = more
+        self.captured = time.monotonic()
         self.audio = np.concatenate(frames)
         self.decided = threading.Event()
         self.cancelled = False
@@ -299,6 +323,7 @@ def emit(**fields):
 
 
 def capture(segments, pending):
+    error = None
     try:
         while True:
             packet = sys.stdin.buffer.read(1 + PACKET * 2)
@@ -311,14 +336,61 @@ def capture(segments, pending):
             for phrase in segments[source].feed(pcm):
                 pending.put_nowait((source, phrase))
     except queue.Full:
-        pending.put("Speech processing fell behind. Restart subtitles.")
+        error = "Speech processing fell behind. Restart subtitles."
     except Exception:
-        pending.put("Unable to read the audio stream.")
+        error = "Unable to read the audio stream."
     finally:
+        # Resolve speculative work even if the input pipe closes mid-pause.
+        for segment in segments:
+            if segment.candidate is not None:
+                segment.candidate.decide(cancelled=True)
+        if error:
+            pending.put(error)
         pending.put(None)
 
 
 SAM_ERROR = "Local AWS SAM unavailable. Start Relay SAM on port 3001 and check Docker and the SDK."
+
+
+def recognized_phrases(pipeline, languages, pending):
+    contexts = [None, None]
+    while (item := pending.get()) is not None:
+        if isinstance(item, str):
+            emit(event="error", message=item)
+            return
+        source, phrase = item
+        if phrase.cancelled:
+            continue
+        result, carry = live_result(pipeline, languages[source], phrase, contexts[source])
+        # A late Bluetooth packet can delay confirmation. Capture resolves
+        # the decision on resumed speech, confirmed silence or disconnection.
+        phrase.decided.wait()
+        if phrase.cancelled:
+            continue
+        continuous = phrase.more or contexts[source] is not None
+        contexts[source] = carry
+        if result is not None:
+            yield source, phrase.captured, continuous, result
+
+
+def prefetch_phrases(phrases):
+    """Let Whisper handle the next turn while SAM translates, in capture order."""
+    ready = queue.Queue(maxsize=2)
+
+    def recognize():
+        try:
+            for phrase in phrases:
+                ready.put(phrase)
+        except Exception as exc:
+            ready.put(exc)
+        finally:
+            ready.put(None)
+
+    threading.Thread(target=recognize, daemon=True).start()
+    while (item := ready.get()) is not None:
+        if isinstance(item, Exception):
+            raise item
+        yield item
 
 
 def main(folder, language, speak=True, model="openvoice", backend="local"):
@@ -334,13 +406,12 @@ def main(folder, language, speak=True, model="openvoice", backend="local"):
             emit(event="error", message=SAM_ERROR if sam else
                  "AWS translation unavailable. Check the SDK, sign-in, region and Lambda deployment.")
             return
-    pipeline = Pipeline(folder, () if remote else ("en", "ja"))
+    pipeline = Pipeline(folder, () if remote else ("en", "ja"), share_gpu=speak and model == "qwen")
     if remote:
         # Keep speculative recognition local until the pause is confirmed.
         pipeline.translate = {"en": str, "ja": str}
     languages = [language, "ja" if language == "en" else "en"]
     segments = [Segmenter(early=pipeline.asr.model.device == "cuda") for _ in range(2)]
-    contexts = [None, None]
     pending = queue.Queue(maxsize=12)
     voices = queue.Queue(maxsize=10) if speak else None
     voice_thread = None
@@ -357,25 +428,14 @@ def main(folder, language, speak=True, model="openvoice", backend="local"):
     if voice_thread and not voice_thread.is_alive():
         emit(event="warning", message="Voice unavailable. Run setup_speech.py or switch models.")
     threading.Thread(target=capture, args=(segments, pending), daemon=True).start()
-    while (item := pending.get()) is not None:
-        if isinstance(item, str):
-            emit(event="error", message=item)
-            return
-        source, phrase = item
-        if phrase.cancelled:
-            continue
-        lang = languages[source]
-        result, carry = live_result(pipeline, lang, phrase, contexts[source])
-        if not phrase.decided.wait(timeout=1.0) or phrase.cancelled:
-            continue
-        continuous = phrase.more or contexts[source] is not None
-        contexts[source] = carry
-        if result is None:
-            continue
+    phrases = recognized_phrases(pipeline, languages, pending)
+    if remote:
+        phrases = prefetch_phrases(phrases)
+    for source, captured, continuous, result in phrases:
         text, translation, audio, reference_text = result
         if translation and remote is not None:
             try:
-                translation = remote(lang, translation)
+                translation = remote(languages[source], translation)
             except Exception:
                 emit(event="error", message=SAM_ERROR if sam else
                      "AWS translation interrupted. Check your connection or choose local translation.")
@@ -385,7 +445,7 @@ def main(folder, language, speak=True, model="openvoice", backend="local"):
             # Only the wearer's mic can drive outgoing speech or update their voice.
             if source == 0 and voice_thread is not None and voice_thread.is_alive():
                 try:
-                    voices.put_nowait((translation, audio, reference_text, continuous, time.monotonic()))
+                    voices.put_nowait((translation, audio, reference_text, continuous, captured))
                 except queue.Full:
                     emit(event="warning", message="Speech queue full. One phrase is available in captions only.")
 
@@ -557,6 +617,12 @@ def speech_parts(text, language):
     while len(text) > limit:
         window = text[:limit]
         end = max((m.end() for m in re.finditer(r"[。！？!?]|\.(?=\s)", window)), default=0)
+        if not end and language == "en":
+            # Keep an unbroken clause together if it only slightly exceeds
+            # the target. A second prompt can leave a gap mid-sentence.
+            end = max((m.end() for m in re.finditer(r"[、，,;；]", window)), default=0)
+            if not end and len(text) <= 46:
+                break
         if not end:
             end = max((m.end() for m in re.finditer(r"[、，,;；]|\s", window)), default=0)
         if not end:
@@ -573,6 +639,62 @@ def speech_parts(text, language):
         yield text
 
 
+def playback_speed(age, continuous):
+    # Include recognition, translation and any already scheduled playback.
+    # Keep short turns at normal speed and ease off as the queue drains.
+    return 1 + min(0.30, max(0.08 if continuous else 0, (age - 1.2) * 0.14))
+
+
+def paced_audio(chunks, speed):
+    """Keep one pitch-preserving tempo filter across a whole spoken part."""
+    if speed == 1:
+        yield from chunks
+        return
+    import av
+
+    graph = av.filter.Graph()
+    source = graph.add_abuffer(sample_rate=RATE, format="s16", layout="mono")
+    graph.link_nodes(source, graph.add("atempo", str(speed)), graph.add("abuffersink"))
+    graph.configure()
+
+    def drain():
+        while True:
+            try:
+                yield graph.pull().to_ndarray().ravel()
+            except (av.error.BlockingIOError, av.error.EOFError):
+                return
+
+    def finish():
+        graph.push(None)
+        tail = list(drain())
+        if tail:
+            yield np.concatenate(tail)
+
+    first = True
+    try:
+        for samples in chunks:
+            if first and len(samples) < RATE // 10:
+                # A very short utterance can fit inside the filter latency.
+                yield samples
+                continue
+            first = False
+            # Small input frames let the filter emit most of each block
+            # immediately. Batch them back together for the native player.
+            ready = []
+            for start in range(0, len(samples), 512):
+                block = np.ascontiguousarray(samples[None, start:start + 512], dtype=np.int16)
+                frame = av.AudioFrame.from_ndarray(block, format="s16", layout="mono")
+                frame.sample_rate = RATE
+                graph.push(frame)
+                ready.extend(drain())
+            if ready:
+                yield np.concatenate(ready)
+    except TimeoutError:
+        yield from finish()
+        raise
+    yield from finish()
+
+
 def voice_worker(jobs, folder, language, model, warmed):
     # Capture CUDA graphs here, on the same thread used for live inference.
     try:
@@ -584,16 +706,18 @@ def voice_worker(jobs, folder, language, model, warmed):
         warmed.set()
     playback_end = 0.0
     while True:
-        translation, audio, text, continuous, queued = jobs.get()
+        translation, audio, text, continuous, captured = jobs.get()
+        age = max(time.monotonic(), playback_end) - captured
         if model == "qwen":
-            voice.continuous = continuous or max(time.monotonic(), playback_end) - queued > 0.7
+            voice.continuous = continuous or age > 1.9
         try:
             emit(event="generating", active=True)
             parts = speech_parts(translation, language) if model == "qwen" else [translation]
             for part in parts:
                 try:
                     if model == "qwen" and voice.steps and voice.wave:
-                        for samples in live_voice(voice, language, part, audio, text):
+                        chunks = live_voice(voice, language, part, audio, text)
+                        for samples in paced_audio(chunks, playback_speed(age, continuous)):
                             # Bound the native playback queue without discarding
                             # middle chunks or blocking recognition.
                             ahead = playback_end - time.monotonic()

@@ -10,6 +10,38 @@ from qwen_voice import QwenVoice
 
 
 class LiveTests(unittest.TestCase):
+    def test_translation_prefetch_keeps_both_channels_in_order(self):
+        pending = engine.queue.Queue()
+        pipeline = Mock()
+        pipeline.recognize_and_translate.side_effect = [("one", "一"), ("二", "two"), ("three", "三")]
+        for i in range(4):
+            phrase = engine.Phrase([np.zeros(16000)])
+            phrase.decide(cancelled=i == 1)
+            pending.put((int(i == 2), phrase))
+        pending.put(None)
+        results = engine.recognized_phrases(pipeline, ["en", "ja"], pending)
+        self.assertEqual([(src, result[:2]) for src, _, _, result in engine.prefetch_phrases(results)],
+                         [(0, ("one", "一")), (1, ("二", "two")), (0, ("three", "三"))])
+
+    def test_prefetch_propagates_recognition_failure(self):
+        def failing():
+            yield "first"
+            raise ValueError("transcription failed")
+
+        results = engine.prefetch_phrases(failing())
+        self.assertEqual(next(results), "first")
+        with self.assertRaisesRegex(ValueError, "transcription failed"):
+            next(results)
+
+    def test_disconnected_input_cancels_unconfirmed_pause(self):
+        candidate = engine.Phrase([np.zeros(16000)])
+        pending = engine.queue.Queue()
+        with patch.object(engine.sys, "stdin") as stream:
+            stream.buffer.read.return_value = b""
+            engine.capture([SimpleNamespace(candidate=candidate)], pending)
+        self.assertTrue(candidate.decided.is_set() and candidate.cancelled)
+        self.assertIsNone(pending.get_nowait())
+
     def test_short_pause_cancels_early_result_without_losing_words(self):
         with patch.object(engine, "get_vad_model"):
             segment = engine.Segmenter(early=True)
@@ -76,6 +108,31 @@ class LiveTests(unittest.TestCase):
     def test_intentional_repetition_survives_overlap(self):
         words = [SimpleNamespace(start=i / 5, end=(i + 1) / 5, word=" yes") for i in range(3)]
         self.assertEqual(engine.next_word(words, 0.4, [" yes", " yes"]), 2)
+        self.assertEqual(engine.next_word(words[2:], 0.4, [" yes"]), 0)
+
+    def test_new_word_straddling_an_uncertain_boundary_survives(self):
+        words = [SimpleNamespace(start=0.2, end=0.7, word=" old"),
+                 SimpleNamespace(start=0.7, end=1.18, word=" information")]
+        self.assertEqual(engine.next_word(words, 1, [" different"]), 1)
+
+    def test_dependent_clause_keeps_its_subject(self):
+        words = [SimpleNamespace(start=i / 3, end=(i + 1) / 3, word=" " + word)
+                 for i, word in enumerate("If I keep talking about what we did yesterday and then".split())]
+        self.assertEqual(engine.clause_end(words[:8], 0, 2.7, "en"), 0)
+        self.assertEqual(engine.clause_end(words, 0, 3.7, "en"), 9)
+
+    def test_empty_recognition_retries_recent_audio_and_recovers_last_word(self):
+        pipeline = Mock()
+        pipeline.translate = {"en": str}
+        pipeline.timed_words.side_effect = [[], [SimpleNamespace(start=5.7, end=6.3, word=" tomorrow.")]]
+        audio = np.arange(10 * engine.RATE, dtype=np.float32)
+        result, carry = engine.live_result(pipeline, "en", engine.Phrase([audio], more=True), None)
+        self.assertIsNone(result)
+        np.testing.assert_array_equal(carry[0], audio[-6 * engine.RATE:])
+        last = engine.Phrase([np.zeros(engine.RATE)])
+        result, carry = engine.live_result(pipeline, "en", last, carry)
+        self.assertEqual(result[0], "tomorrow.")
+        self.assertIsNone(carry)
 
     def test_clause_window_progresses_even_with_early_punctuation(self):
         words = [SimpleNamespace(start=i, end=i + 1, word=" word") for i in range(9)]
@@ -103,7 +160,13 @@ class LiveTests(unittest.TestCase):
             parts = list(engine.speech_parts(text, language))
             self.assertGreater(len(parts), 1)
             self.assertEqual("".join("".join(parts).split()), "".join(text.split()))
-            self.assertLessEqual(max(map(len, parts)), 38 if language == "en" else 105)
+            self.assertLessEqual(max(map(len, parts)), 46 if language == "en" else 105)
+
+    def test_spoken_japanese_prefers_punctuation_over_an_internal_space(self):
+        phrase = "なぜなら 耳を傾けている人々が 会話の全てを フォローできるようにしなくてはいけないからです"
+        self.assertEqual(list(engine.speech_parts(phrase, "en")), [phrase])
+        text = "最初に確認してください、" + phrase
+        self.assertEqual(list(engine.speech_parts(text, "en")), ["最初に確認してください、", phrase])
 
     def test_voice_limit_does_not_discard_following_sentences(self):
         jobs = Mock()
@@ -136,6 +199,35 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(normal[2], len(wav))
         voice.speaker.run.assert_called_once()
 
+    def test_live_pacing_catches_up_without_changing_pitch_or_losing_the_tail(self):
+        self.assertEqual(engine.playback_speed(0.5, False), 1)
+        self.assertLess(engine.playback_speed(1.0, True), engine.playback_speed(3, True))
+        self.assertEqual(engine.playback_speed(20, True), 1.3)
+        t = np.arange(2 * engine.RATE) / engine.RATE
+        tone = (12000 * np.sin(t * 2 * np.pi * 220)).astype(np.int16)
+        blocks = np.array_split(tone, 5)
+        self.assertIs(next(engine.paced_audio(blocks, 1)), blocks[0])
+        output = list(engine.paced_audio(blocks, 1.25))
+        self.assertGreater(len(output[0]), engine.RATE // 5)
+        samples = np.concatenate(output)
+        self.assertAlmostEqual(len(samples) / engine.RATE, 1.6, delta=0.04)
+        peak = np.argmax(abs(np.fft.rfft(samples))) * engine.RATE / len(samples)
+        self.assertAlmostEqual(peak, 220, delta=2)
+        self.assertGreater(np.max(abs(samples[-400:])), 8000)
+
+    def test_timeout_flushes_the_last_decoded_audio(self):
+        tone = np.full(engine.RATE, 5000, dtype=np.int16)
+
+        def interrupted():
+            yield tone
+            raise TimeoutError()
+
+        blocks = []
+        with self.assertRaises(TimeoutError):
+            blocks.extend(engine.paced_audio(interrupted(), 1.2))
+        expected = np.concatenate(list(engine.paced_audio([tone], 1.2)))
+        np.testing.assert_array_equal(np.concatenate(blocks), expected)
+
     def test_stream_never_repeats_context_or_outputs_padding(self):
         voice = QwenVoice.__new__(QwenVoice)
         voice.steps = Mock(size=160)
@@ -143,14 +235,16 @@ class LiveTests(unittest.TestCase):
         voice.wave.decode.side_effect = lambda block: np.repeat(block[0, :, 0], 1920)
         voice._reference = Mock()
         voice._prompt = Mock(return_value=np.zeros((1, 10, 1024)))
-        for size in (1, 11, 17, 25, 57):
+        for size in (1, 11, 17, 25, 57, 64):
             with self.subTest(frames=size):
+                voice.continuous = size == 64
                 codes = [np.full(16, i, np.int64) for i in range(size)]
                 voice._generate = Mock(return_value=iter(codes))
                 chunks = list(voice.stream("en", "test", None, "test"))
                 np.testing.assert_array_equal(np.concatenate(chunks), np.repeat(np.arange(size), 1920))
                 if size > 25:
                     self.assertGreater(len(chunks), 1)
+                    self.assertGreaterEqual(len(chunks[0]), (16 if voice.continuous else 11) * 1920)
 
     def test_screen_pronunciation_changes_only_the_japanese_speech_prompt(self):
         voice = QwenVoice.__new__(QwenVoice)

@@ -357,6 +357,13 @@ aside button {
   grid-template-rows: auto repeat(2, minmax(0, 1fr));
   padding-bottom: 8px;
 }
+/* Use the idle speaker's space for long bilingual captions. */
+.preview:has(p:first-of-type strong):has(p:last-of-type .waiting) {
+  grid-template-rows: auto minmax(0, 1fr) 60px;
+}
+.preview:has(p:first-of-type .waiting):has(p:last-of-type strong) {
+  grid-template-rows: auto 60px minmax(0, 1fr);
+}
 .preview p {
   margin: 0 21px;
   align-items: center;

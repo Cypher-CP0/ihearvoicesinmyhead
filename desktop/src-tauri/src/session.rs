@@ -14,6 +14,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn needs_silence(microphone: bool, idle: Duration) -> bool {
+    // Bluetooth can deliver several 40 ms packets together. Inserting
+    // silence between those bursts splits words and lengthens the input.
+    // Quiet WASAPI loopback, however, can stop sending packets entirely.
+    idle >= Duration::from_millis(if microphone { 160 } else { 55 })
+}
+
 #[derive(Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
@@ -165,9 +172,7 @@ impl Shared {
                 for (i, channel) in [&local, &other].iter().enumerate() {
                     let frame = match channel.frames.try_recv() {
                         Ok(frame) => frame,
-                        // WASAPI may stop delivering buffers when a meeting goes quiet.
-                        // Provide silence for endpoint detection during that gap.
-                        Err(_) if last[i].elapsed() >= Duration::from_millis(55) => [0; FRAME],
+                        Err(_) if needs_silence(i == 0, last[i].elapsed()) => [0; FRAME],
                         Err(_) => continue,
                     };
                     last[i] = Instant::now();
@@ -371,6 +376,13 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn microphone_jitter_does_not_pad_continuous_speech() {
+        assert!(!needs_silence(true, Duration::from_millis(90)));
+        assert!(needs_silence(false, Duration::from_millis(90)));
+        assert!(needs_silence(true, Duration::from_millis(160)));
+    }
 
     #[test]
     fn voice_destination_never_falls_back_to_headphones() {

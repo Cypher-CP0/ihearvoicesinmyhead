@@ -164,7 +164,7 @@ class QwenVoice:
         # identity is always encoded from the original, unmodified microphone.
         quick = self.continuous and len(original) >= 24000
         if quick not in self.paced:
-            example = paced_reference(original, 1.18) if quick else original
+            example = paced_reference(original, 1.30) if quick else original
             self.paced[quick] = self._codes(example)
         return speaker, words, self.paced[quick]
 
@@ -278,7 +278,11 @@ class QwenVoice:
         streaming = live and self.wave and self.steps and prompt.shape[1] <= self.steps.size
         frames = []
         start = 0
-        threshold = 11 if streaming else 25
+        # Keep a larger cushion when accelerated playback competes with
+        # recognition for the same GPU. Short, isolated turns start sooner.
+        threshold = 25
+        if streaming:
+            threshold = 16 if self.continuous else 11
         for code in self._generate(prompt, min(180, max(90, 6 * len(text)))):
             frames.append(code)
             if len(frames) == 1:
@@ -287,8 +291,8 @@ class QwenVoice:
                 if streaming and not start:
                     # On overloaded GPUs build a larger cushion before playback.
                     rate = (time.perf_counter() - first) / (len(frames) - 1)
-                    if rate > 0.068 and threshold < 18:
-                        threshold = 18
+                    if rate > 0.060 and threshold < 20:
+                        threshold = 20
                         continue
                 yield self._decode(frames, start)
                 start = len(frames)
