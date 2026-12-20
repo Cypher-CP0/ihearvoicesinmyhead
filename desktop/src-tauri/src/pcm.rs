@@ -2,7 +2,7 @@ use cpal::{FromSample, SizedSample};
 use crossbeam_channel::{Sender, TrySendError};
 
 pub const RATE: u32 = 16000;
-pub const FRAME: usize = 1600;
+pub const FRAME: usize = 640;
 pub type Frame = [i16; FRAME];
 
 // Carry fractional time across callbacks. Each 16 kHz sample is the weighted
@@ -70,12 +70,12 @@ mod tests {
     #[test]
     fn resampling_preserves_duration_and_downmixes_across_callbacks() {
         for rate in [8000, 16000, 44100, 48000, 96000] {
-            let (tx, rx) = crossbeam_channel::bounded(10);
+            let (tx, rx) = crossbeam_channel::bounded(RATE as usize / FRAME);
             let mut f = Framer::new(2, rate, tx);
             for packet in [0.75_f32, -0.25].repeat(rate as usize).chunks(286) {
                 f.push(packet).unwrap()
             }
-            assert_eq!(rx.len(), 10);
+            assert_eq!(rx.len(), RATE as usize / FRAME);
             for frame in rx.try_iter() {
                 assert!(frame.iter().all(|&s| s == 8192))
             }

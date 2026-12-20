@@ -2,6 +2,8 @@
 
 import json
 import logging
+import time
+from pathlib import Path
 
 import numpy as np
 
@@ -69,6 +71,10 @@ class QwenVoice:
         self.encoder = graph("tok_encoder")
         self.talker = graph("talker_cache")
         gpu_predictor = root / "cuda_fp32/code_predictor.onnx"
+        optimized = root / "stream-v1"
+        self.steps = self.wave = self.prefill = None
+        if (optimized / "predictor.onnx").is_file():
+            gpu_predictor = optimized / "predictor.onnx"
         self.cuda = None
         self.graph = graph
         self.predictor = None
@@ -80,7 +86,25 @@ class QwenVoice:
         if self.cuda is None:
             self.predictor = graph("code_predictor")
         self.residual = graph("residual_embed")
-        self.decoder = graph("tok_decoder")
+        if self.cuda and (optimized / "step.onnx").is_file():
+            try:
+                if "CudaSteps" in globals():
+                    steps, decoder, prefill = CudaSteps, CudaDecoder, cuda_prefill
+                else:
+                    import runpy
+                    module = runpy.run_path(str(Path(__file__).with_name("live_cuda.py")))
+                    steps, decoder = module["CudaSteps"], module["CudaDecoder"]
+                    prefill = module["cuda_prefill"]
+                self.steps = steps(optimized / "step.onnx", ort)
+                self.wave = decoder(optimized / "decoder.onnx", ort)
+            except Exception:
+                logging.exception("Fast voice initialization failed, using standard decoding")
+            if self.wave:
+                try:
+                    self.prefill = prefill(folder, ort)
+                except Exception:
+                    logging.warning("Using CPU for the voice prompt")
+        self.decoder = None if self.wave else graph("tok_decoder")
         self.role = self._text([cfg["im_start_token_id"], cfg["assistant_token_id"],
                                 self.tokenizer.token_to_id("Ċ")])
         self.bos, self.eos, self.pad = np.split(self._text([
@@ -152,17 +176,32 @@ class QwenVoice:
         empty = np.empty((1, c["num_key_value_heads"], 0, c["head_dim"]), np.float32)
         cache = dict.fromkeys(self.cache_names, empty)
         past = 0
-        frames = []
+        fast = self.steps if self.steps and prompt.shape[1] <= self.steps.size else None
         seen = set()
         for _ in range(limit):
             end = past + prompt.shape[1]
-            logits, hidden, *state = self.talker.run(None, {
-                "inputs_embeds": prompt,
-                "position_ids": np.tile(np.arange(past, end, dtype=np.int64), (3, 1, 1)),
-                "attention_mask": np.ones((1, end), np.int64),
-                **cache,
-            })
-            past, cache = end, dict(zip(self.cache_names, state))
+            if fast and past:
+                logits, hidden = fast.run(prompt)
+            else:
+                inputs = {
+                    "inputs_embeds": prompt,
+                    "position_ids": np.tile(np.arange(past, end, dtype=np.int64), (3, 1, 1)),
+                    "attention_mask": np.ones((1, end), np.int64),
+                    **cache,
+                }
+                if fast and self.prefill:
+                    try:
+                        logits, hidden, *state = self.prefill.run(None, inputs)
+                    except Exception:
+                        self.prefill = None
+                        logits, hidden, *state = self.talker.run(None, inputs)
+                else:
+                    logits, hidden, *state = self.talker.run(None, inputs)
+                if fast:
+                    fast.begin(state)
+                else:
+                    cache = dict(zip(self.cache_names, state))
+            past = end
             scores = logits[0, -1]
             scores[-1024:stop] = -np.inf
             scores[stop + 1:] = -np.inf
@@ -178,30 +217,52 @@ class QwenVoice:
             last = np.ascontiguousarray(hidden[:, -1])
             for group in range(1, 16):
                 codes[0, group] = sample(self._predict(last, codes, group))
-            frames.append(codes[0])
+            yield codes[0]
             prompt = self._embed(codes) + self.pad
         else:
             raise ValueError("Qwen reached the speech duration limit")
-        if not frames:
-            raise ValueError("Qwen produced no speech")
-        return np.stack(frames)
 
-    def _decode(self, frames):
-        # Fixed-size decoder. Give the last block left context rather than padding its start.
-        chunks = []
-        for start in range(0, len(frames), 25):
-            end = min(start + 25, len(frames))
-            window = frames[max(0, end - 25):end]
-            offset = len(window) - (end - start)
-            block = np.resize(window, (1, 25, 16))
+    def _decode(self, frames, start):
+        # The causal decoder consumes 25 frames. Retain left context and
+        # discard both the already-played prefix and right padding.
+        window = np.stack(frames[-25:])
+        block = np.resize(window, (1, 25, 16))
+        if self.wave:
+            pcm = self.wave.decode(block)
+        else:
             pcm = self.decoder.run(None, {"audio_codes": block})[0].ravel()
-            chunks.append(pcm[offset * 1920:len(window) * 1920])
-        return np.concatenate(chunks)
+        count = len(window)
+        return pcm[(count - (len(frames) - start)) * 1920:count * 1920]
 
-    def generate(self, language, text, wav, transcript):
-        """Input and output are mono float32 at 24 kHz. Language is the mic language."""
+    def stream(self, language, text, wav, transcript, live=True):
         reference = self._reference(wav, transcript)
         target = "japanese" if language == "en" else "english"
         prompt = self._prompt(target, text, reference)
-        codes = self._generate(prompt, min(180, max(55, 4 * len(text))))
-        return self._decode(codes)
+        streaming = live and self.wave and self.steps and prompt.shape[1] <= self.steps.size
+        frames = []
+        start = 0
+        threshold = 11 if streaming else 25
+        for code in self._generate(prompt, min(180, max(55, 4 * len(text)))):
+            frames.append(code)
+            if len(frames) == 1:
+                first = time.perf_counter()
+            if len(frames) - start == threshold:
+                if streaming and not start:
+                    # On overloaded GPUs build a larger cushion before playback.
+                    rate = (time.perf_counter() - first) / (len(frames) - 1)
+                    if rate > 0.068 and threshold < 18:
+                        threshold = 18
+                        continue
+                yield self._decode(frames, start)
+                start = len(frames)
+                if streaming:
+                    # The first block loses leading silence. Keep the next
+                    # block short enough to decode before playback catches up.
+                    threshold = 6 if start == 11 else 8
+        if not frames:
+            raise ValueError("Qwen produced no speech")
+        if len(frames) != start:
+            yield self._decode(frames, start)
+
+    def generate(self, language, text, wav, transcript):
+        return np.concatenate(list(self.stream(language, text, wav, transcript, False)))

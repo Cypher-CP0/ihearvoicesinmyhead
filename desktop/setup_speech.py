@@ -22,6 +22,8 @@ def main():
                "-r", str(Path(__file__).with_name("requirements.txt"))]
     if args.cuda or args.qwen_cuda:
         command.append("nvidia-cublas-cu12==12.6.4.1")
+    if args.qwen_cuda:
+        command.extend(["onnx==1.20.1", "ml_dtypes==0.5.4"])
     subprocess.run(command, check=True)
     if args.qwen_cuda:
         # Keep GPU and CPU builds of ONNX Runtime in separate directories.
@@ -29,6 +31,9 @@ def main():
                         "--no-deps", "--upgrade", "--target", str(args.dest / "qwen-cuda"),
                         "-r", str(Path(__file__).with_name("qwen-cuda.txt"))], check=True)
     download(args.dest, qwen_cuda=args.qwen_cuda)
+    if args.qwen_cuda:
+        subprocess.run([str(python), "-I", "-B", str(Path(__file__).with_name("prepare_voice.py")),
+                        str(args.dest)], check=True)
     print(f"Ready in {args.dest}")
 
 

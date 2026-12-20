@@ -141,18 +141,21 @@ impl Engine {
         model: VoiceModel,
         stopped: impl Fn() -> bool,
     ) -> Result<Option<Self>, String> {
+        // Keep the worker embedded without hitting the Windows command line limit.
+        // Only the fixed-length bundled source precedes the raw audio stream.
+        let source = concat!(
+            include_str!("../../live_cuda.py"),
+            "\n",
+            include_str!("../../qwen_voice.py"),
+            "\n",
+            include_str!("../../engine.py")
+        );
         let mut process = Command::new(folder.join(r"engine\Scripts\python.exe"))
-            .args([
-                "-I",
-                "-B",
-                "-u",
-                "-c",
-                concat!(
-                    include_str!("../../qwen_voice.py"),
-                    "\n",
-                    include_str!("../../engine.py")
-                ),
-            ])
+            .args(["-I", "-B", "-u", "-c"])
+            .arg(format!(
+                "import sys; exec(sys.stdin.buffer.read({}))",
+                source.len()
+            ))
             .arg(folder)
             .arg(if japanese { "ja" } else { "en" })
             .arg(match &mode {
@@ -174,7 +177,7 @@ impl Engine {
             })?;
         let mut input = process.stdin.take().unwrap();
         let output = process.stdout.take().unwrap();
-        let (frames, audio) = bounded::<(u8, Frame)>(24);
+        let (frames, audio) = bounded::<(u8, Frame)>(60);
         let (tx, events) = bounded(32);
         let engine = Self {
             process,
@@ -182,6 +185,9 @@ impl Engine {
             events,
         };
         thread::spawn(move || {
+            if input.write_all(source.as_bytes()).is_err() {
+                return;
+            }
             if let WorkerMode::Replay(clip) = mode {
                 // Closing stdin ends the single utterance, including any final word.
                 let bytes: Vec<_> = clip.into_iter().flat_map(i16::to_le_bytes).collect();
@@ -308,18 +314,22 @@ mod tests {
     #[test]
     #[ignore = "requires installed models and an English 16 kHz PCM speech clip"]
     fn translate_speech() {
+        check_live(VoiceModel::OpenVoice);
+    }
+
+    #[test]
+    #[ignore = "requires installed Qwen models and an English 16 kHz PCM speech clip"]
+    fn qwen_live() {
+        check_live(VoiceModel::Qwen);
+    }
+
+    fn check_live(model: VoiceModel) {
         let root = std::env::var_os("RELAY_TEST_MODELS")
             .map(PathBuf::from)
             .unwrap_or_else(|| assets().unwrap());
-        let engine = Engine::launch(
-            &root,
-            false,
-            WorkerMode::Live,
-            VoiceModel::OpenVoice,
-            || false,
-        )
-        .unwrap()
-        .unwrap();
+        let engine = Engine::launch(&root, false, WorkerMode::Live, model, || false)
+            .unwrap()
+            .unwrap();
         let raw = std::fs::read(std::env::var("RELAY_TEST_PCM").unwrap()).unwrap();
         let mut samples = vec![0; 8000];
         samples.extend(
@@ -330,18 +340,24 @@ mod tests {
         for block in samples.chunks_exact(FRAME) {
             engine.submit(0, block.try_into().unwrap()).unwrap();
             engine.submit(1, [0; FRAME]).unwrap();
-            thread::sleep(Duration::from_millis(40));
+            thread::sleep(Duration::from_millis(16));
         }
         let start = Instant::now();
         let mut results = vec![];
-        let mut spoken = false;
-        while start.elapsed() < Duration::from_secs(20) {
+        let mut chunks = 0;
+        let mut audible = false;
+        let mut complete = false;
+        while start.elapsed() < Duration::from_secs(90) {
             let event = engine.event().unwrap();
             if let Some(Event::Voice { ref audio }) = event {
                 assert!(!results.is_empty(), "Speech arrived before the caption");
-                assert!(audio.iter().any(|s| s.unsigned_abs() > 100));
-                assert!(!spoken, "Duplicate voice output");
-                spoken = true;
+                assert!(!audio.is_empty());
+                audible |= audio.iter().any(|s| s.unsigned_abs() > 100);
+                chunks += 1;
+            }
+            if let Some(Event::Generating { active: false }) = event {
+                complete = true;
+                break;
             }
             if let Some(Event::Warning { ref message }) = event {
                 panic!("{message}");
@@ -361,12 +377,16 @@ mod tests {
                 );
                 results.push((text, translation));
             }
-            if spoken && start.elapsed() > Duration::from_secs(2) {
-                break;
-            }
             thread::sleep(Duration::from_millis(30));
         }
         assert!(!results.is_empty(), "No translations returned");
-        assert!(spoken, "No translated audio after the caption");
+        assert!(
+            complete && audible,
+            "Missing or incomplete translated audio"
+        );
+        if matches!(model, VoiceModel::OpenVoice) {
+            assert_eq!(chunks, 1, "Duplicate voice output");
+        }
+        println!("Received {chunks} audio chunk(s)");
     }
 }

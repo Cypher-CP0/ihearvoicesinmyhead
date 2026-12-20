@@ -155,7 +155,7 @@ pub fn channel(
         device.default_input_config()
     }
     .map_err(|e| e.to_string())?;
-    let (tx, rx) = bounded(15);
+    let (tx, rx) = bounded(38);
     let send = capture.then_some(tx);
     let stream = match config.sample_format() {
         SampleFormat::F32 => open::<f32>(device, config.into(), meter, send),
@@ -202,11 +202,39 @@ pub struct LivePlayer {
     pending: Arc<AtomicUsize>,
 }
 
+fn fill_live(
+    mut out: &mut [f32],
+    channels: usize,
+    items: &Receiver<Vec<i16>>,
+    count: &AtomicUsize,
+    current: &mut Vec<i16>,
+    position: &mut usize,
+) {
+    // A callback can cross a chunk boundary. Fill the remainder immediately.
+    while !out.is_empty() {
+        if current.is_empty() {
+            let Ok(next) = items.try_recv() else {
+                out.fill(0.0);
+                break;
+            };
+            *current = next;
+            *position = 0;
+        }
+        let n = out.len().min((current.len() - *position) * channels);
+        render(current, position, &mut out[..n], channels);
+        out = &mut out[n..];
+        if *position >= current.len() {
+            current.clear();
+            count.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
 impl LivePlayer {
     pub fn open(device: &Device, errors: Arc<Meter>) -> Result<Self, String> {
         let config = playback_config(device)?;
         let channels = config.channels as usize;
-        let (queue, items) = bounded::<Vec<i16>>(2);
+        let (queue, items) = bounded::<Vec<i16>>(10);
         let pending = Arc::new(AtomicUsize::new(0));
         let count = pending.clone();
         let mut current = Vec::new();
@@ -215,19 +243,7 @@ impl LivePlayer {
             .build_output_stream(
                 config,
                 move |out: &mut [f32], _| {
-                    if current.is_empty() {
-                        let Ok(next) = items.try_recv() else {
-                            out.fill(0.0);
-                            return;
-                        };
-                        current = next;
-                        position = 0;
-                    }
-                    render(&current, &mut position, out, channels);
-                    if position >= current.len() {
-                        current.clear();
-                        count.fetch_sub(1, Ordering::Release);
-                    }
+                    fill_live(out, channels, &items, &count, &mut current, &mut position);
                 },
                 move |err| report(&errors, err),
                 Some(Duration::from_secs(4)),
@@ -376,6 +392,21 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(4));
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn consecutive_chunks_have_no_silent_seam() {
+        let (tx, rx) = bounded(2);
+        tx.send(vec![16384; 2]).unwrap();
+        tx.send(vec![-8192; 2]).unwrap();
+        let count = AtomicUsize::new(2);
+        let mut pcm = [0.0; 10];
+        fill_live(&mut pcm, 2, &rx, &count, &mut vec![], &mut 0);
+        assert_eq!(
+            pcm,
+            [0.5, 0.5, 0.5, 0.5, -0.25, -0.25, -0.25, -0.25, 0.0, 0.0]
+        );
+        assert_eq!(count.load(Ordering::Acquire), 0);
     }
 
     #[test]

@@ -129,7 +129,7 @@ impl Shared {
                         Ok(frame) => frame,
                         // WASAPI may stop delivering buffers when a meeting goes quiet.
                         // Provide silence for endpoint detection during that gap.
-                        Err(_) if last[i].elapsed() >= Duration::from_millis(130) => [0; FRAME],
+                        Err(_) if last[i].elapsed() >= Duration::from_millis(55) => [0; FRAME],
                         Err(_) => continue,
                     };
                     last[i] = Instant::now();

@@ -28,7 +28,7 @@ from faster_whisper import WhisperModel
 from faster_whisper.vad import get_vad_model, get_speech_timestamps, VadOptions
 
 RATE = 16000
-PACKET = 1600  # 100 ms, mono, little-endian i16
+PACKET = 640  # 40 ms, mono, little-endian i16
 
 
 def meeting_terms(text):
@@ -99,9 +99,23 @@ class Pipeline:
         return "".join(s.text for s in segments if s.avg_logprob > -1.1).strip()
 
 
+class Phrase:
+    """Recognition may run during a pause. Publish only after it is confirmed."""
+    def __init__(self, frames):
+        self.audio = np.concatenate(frames)
+        self.decided = threading.Event()
+        self.cancelled = False
+
+    def decide(self, cancelled=False):
+        self.cancelled = cancelled
+        self.decided.set()
+
+
 class Segmenter:
     """Independent recurrent Silero state for one speaker. A pause commits a phrase."""
-    def __init__(self):
+    def __init__(self, early=False):
+        self.early = early
+        self.candidate = None
         self.vad = get_vad_model().session
         self.h = np.zeros((1, 1, 128), dtype=np.float32)
         self.c = self.h.copy()
@@ -132,10 +146,22 @@ class Segmenter:
             self.frames.append(frame)
             self.voiced += int(speech)
             self.quiet = 0 if speech else self.quiet + 1
+            if speech and self.candidate is not None:
+                # The speaker continued. Keep all frames for the longer phrase.
+                self.candidate.decide(cancelled=True)
+                self.candidate = None
+            if self.early and self.quiet == 3 and self.voiced >= 5:
+                self.candidate = Phrase(self.frames)
+                yield self.candidate
             # Prefer a breath over a mid-word cut. Bound continuous speech to 8 s.
-            if self.quiet >= 14 or (len(self.frames) >= 135 and self.quiet >= 5) or len(self.frames) >= 250:
-                if self.voiced >= 5:
-                    yield np.concatenate(self.frames)
+            if self.quiet >= 7 or (len(self.frames) >= 96 and self.quiet >= 5) or len(self.frames) >= 250:
+                if self.candidate is not None:
+                    self.candidate.decide()
+                    self.candidate = None
+                elif self.voiced >= 5:
+                    phrase = Phrase(self.frames)
+                    phrase.decide()
+                    yield phrase
                 self.frames.clear()
                 self.quiet = self.voiced = 0
 
@@ -159,8 +185,8 @@ def capture(segments, pending):
                 raise ValueError("Invalid audio packet")
             source = packet[0]
             pcm = np.frombuffer(packet, dtype="<i2", offset=1).astype(np.float32) / 32768
-            for audio in segments[source].feed(pcm):
-                pending.put_nowait((source, audio))
+            for phrase in segments[source].feed(pcm):
+                pending.put_nowait((source, phrase))
     except queue.Full:
         pending.put("Speech processing fell behind. Restart subtitles.")
     except Exception:
@@ -172,23 +198,35 @@ def capture(segments, pending):
 def main(folder, language, speak=True, model="openvoice"):
     pipeline = Pipeline(folder)
     languages = [language, "ja" if language == "en" else "en"]
-    segments = [Segmenter(), Segmenter()]
+    segments = [Segmenter(early=pipeline.asr.model.device == "cuda") for _ in range(2)]
     pending = queue.Queue(maxsize=5)
     voices = queue.Queue(maxsize=1 if model == "qwen" else 2) if speak else None
     voice_thread = None
     if speak:
-        voice_thread = threading.Thread(target=voice_worker, args=(voices, folder, language, model),
+        warmed = threading.Event()
+        voice_thread = threading.Thread(target=voice_worker, args=(voices, folder, language, model, warmed),
                                         daemon=True)
         voice_thread.start()
-    emit(event="ready", device=pipeline.asr.model.device)
+        warmed.wait()
+    # Initialize speech decoding and translations before accepting live input.
+    pipeline.transcribe(np.zeros(RATE, np.float32), language)
+    pipeline.translate[language]("こんにちは" if language == "ja" else "Hello")
+    emit(event="ready", device=pipeline.asr.model.device, packet=PACKET)
+    if voice_thread and not voice_thread.is_alive():
+        emit(event="warning", message="Voice unavailable. Run setup_speech.py or switch models.")
     threading.Thread(target=capture, args=(segments, pending), daemon=True).start()
     while (item := pending.get()) is not None:
         if isinstance(item, str):
             emit(event="error", message=item)
             return
-        source, audio = item
+        source, phrase = item
+        if phrase.cancelled:
+            continue
         lang = languages[source]
+        audio = phrase.audio
         text, translation = pipeline.recognize_and_translate(audio, lang)
+        if not phrase.decided.wait(timeout=1.0) or phrase.cancelled:
+            continue
         if translation:
             emit(event="caption", source=source, text=text, translation=translation)
             # Only the wearer's mic can drive outgoing speech or update their voice.
@@ -295,7 +333,7 @@ class VoiceMatch:
 
 def load_voice(folder, language, model):
     if model == "qwen":
-        # Windows embeds both Python modules in its executable.
+        # Windows embeds the speech modules in its executable.
         if "QwenVoice" in globals():
             return QwenVoice(folder)
         import runpy
@@ -325,20 +363,59 @@ def synthesize(voice, model, language, translation, audio, text):
     return (output[start:end] * (19000 / peak)).astype(np.int16)
 
 
-def voice_worker(jobs, folder, language, model):
-    # Start warming the voice while the first phrase is being captured.
+def live_voice(voice, language, translation, audio, text):
+    wav = resample(audio, RATE, 24000)
+    wav *= min(15.0, 0.8 / max(float(np.abs(wav).max()), 1e-5))
+    started = False
+    buffered = None
+    sent_audio = False
+    for chunk in voice.stream(language, translation, wav, text):
+        output = resample(chunk, 24000, RATE)
+        if not np.isfinite(output).all():
+            raise ValueError("Invalid voice samples")
+        if not started:
+            voiced = np.flatnonzero(np.abs(output) > 0.005)
+            if not voiced.size:
+                continue
+            output = output[max(0, voiced[0] - RATE // 25):]
+            started = True
+        # One gain across all chunks avoids jumps in the middle of a word.
+        samples = (np.clip(output, -1, 1) * 24500).astype(np.int16)
+        if buffered is not None:
+            samples = np.concatenate([buffered, samples])
+            buffered = None
+        elif not sent_audio and len(samples) < int(0.37 * RATE):
+            # Trimming a long initial pause can leave too little time to decode
+            # the next chunk. Hold only that short prefix for one more chunk.
+            buffered = samples
+            continue
+        yield samples
+        sent_audio = True
+    if buffered is not None:
+        yield buffered
+    if not started:
+        raise ValueError("Silent Qwen output")
+
+
+def voice_worker(jobs, folder, language, model, warmed):
+    # Capture CUDA graphs here, on the same thread used for live inference.
     try:
         voice = load_voice(folder, language, model)
     except Exception:
         logging.exception("Loading voice model failed")
-        emit(event="warning", message="Voice unavailable. Run setup_speech.py or switch models.")
         return
+    finally:
+        warmed.set()
     while True:
         translation, audio, text = jobs.get()
         try:
             emit(event="generating", active=True)
-            samples = synthesize(voice, model, language, translation, audio, text)
-            emit(event="voice", audio=samples.tolist())
+            if model == "qwen" and voice.steps and voice.wave:
+                for samples in live_voice(voice, language, translation, audio, text):
+                    emit(event="voice", audio=samples.tolist())
+            else:
+                samples = synthesize(voice, model, language, translation, audio, text)
+                emit(event="voice", audio=samples.tolist())
         except Exception:
             logging.exception("Voice inference error")
             emit(event="warning", message="Voice generation failed. Try a short, clear sentence.")

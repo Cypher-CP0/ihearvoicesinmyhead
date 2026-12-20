@@ -43,7 +43,7 @@ npm run desktop
 
 For NVIDIA acceleration, use `py -3.12 setup_speech.py --cuda` instead of the default setup. This installs cuBLAS in the private environment. Whisper uses CUDA on compatible GPUs and falls back to CPU if GPU initialization fails. QuickMT uses CPU int8. The first startup can take longer while the models load.
 
-For Qwen GPU acceleration, use `py -3.12 setup_speech.py --qwen-cuda`. This also enables Whisper acceleration, installs a separate CUDA 12 ONNX Runtime under `speech/qwen-cuda`, and downloads a 571 MB FP32 predictor. Other Qwen components run on the CPU to leave GPU memory for recognition. The CPU predictor remains available.
+For Qwen GPU acceleration, use `py -3.12 setup_speech.py --qwen-cuda`. This also enables Whisper acceleration, installs a separate CUDA 12 ONNX Runtime under `speech/qwen-cuda`, and downloads a 571 MB FP32 predictor. Setup builds local graphs in `stream-v1` for the predictor, speech generation and waveform decoding. Rerun this command when upgrading from an older GPU installation. Relay keeps the original models available for fallback. Start live translation before joining the call so the models have time to load.
 
 Setup downloads about 2.7 GB of pinned model files plus Python packages. It verifies Hugging Face file hashes and creates a local Python environment under `speech/engine`. If upgrading, rerun setup with the same destination to install voice support. After setup, captions and voice replay work offline. OpenVoice English replay requires an English Windows desktop speech voice such as David or Zira.
 
@@ -59,11 +59,11 @@ Run `src-tauri/target/release/relay.exe`. Keep the speech directory and base Pyt
 
 ## Pipeline
 
-Rust captures shared-mode WASAPI audio with CPAL, downmixes to mono and resamples to 16 kHz. An isolated Python process receives tagged 100 ms PCM packets through a private pipe. Each channel has its own Silero voice detector, context, and phrase buffer. The worker commits phrases after roughly 450 ms of silence and queues inference separately from capture. The UI receives the transcript and translation together to prevent mismatched lines.
+Rust captures shared-mode WASAPI audio with CPAL, downmixes to mono and resamples to 16 kHz. An isolated Python process receives tagged 40 ms PCM packets through a private pipe. Each channel has its own Silero voice detector, context, and phrase buffer. The worker commits phrases after roughly 224 ms of silence (160 ms after three seconds of speech) and queues inference separately from capture. The UI receives the transcript and translation together to prevent mismatched lines.
 
 - [Whisper Small](https://huggingface.co/Systran/faster-whisper-small) via [faster-whisper](https://github.com/SYSTRAN/faster-whisper) recognizes the configured language for each channel.
 - [QuickMT English to Japanese](https://huggingface.co/quickmt/quickmt-en-ja) and [QuickMT Japanese to English](https://huggingface.co/quickmt/quickmt-ja-en) by QuickMT, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), are used unmodified with SentencePiece and CTranslate2. Model files are downloaded separately and excluded from Git.
-- [Qwen3-TTS 0.6B Base](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base) with [ONNX Community graphs](https://huggingface.co/onnx-community/Qwen3-TTS-12Hz-0.6B-Base) uses the English or Japanese mic clip and its Whisper transcript as an in-memory prompt. It generates 24 kHz speech in the target language. Relay resamples the result to 16 kHz for Windows playback. This is inference without fine-tuning.
+- [Qwen3-TTS 0.6B Base](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base) with [ONNX Community graphs](https://huggingface.co/onnx-community/Qwen3-TTS-12Hz-0.6B-Base) uses the English or Japanese mic clip and its Whisper transcript as an in-memory prompt. It generates 24 kHz speech in the target language. Relay resamples the result to 16 kHz for Windows playback. This is inference without fine-tuning. On a supported GPU, live playback starts with a short buffer and continues while Qwen generates the rest of the phrase. The decoder keeps a rolling two-second window and outputs only new samples. Mic replay still waits for a complete clip. Captions and voice both need a phrase boundary, so final-word latency depends on the pause, sentence length and hardware.
 - For OpenVoice, Japanese speech uses [pyopenjtalk-plus](https://github.com/tsukumijima/pyopenjtalk-plus) with the unmodified [Mei normal voice](https://github.com/tsukumijima/pyopenjtalk-plus/blob/master/pyopenjtalk/htsvoice/LICENSE_mei), released by the MMDAgent Project Team, © 2009–2013 Nagoya Institute of Technology, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). English speech uses Windows SAPI. Both supply the pronunciation for voice conversion.
 - [OpenVoice V2](https://github.com/myshell-ai/OpenVoice) via [Moonbox’s ONNX export](https://huggingface.co/moonbox-dev/OpenVoiceV2-ONNX) converts that speech to match the microphone. Setup verifies the two FP16 graph files (about 66 MB). The CPU worker averages up to four recent microphone embeddings in memory. Meeting audio never enters the reference set. Speech runs on a separate thread, and Rust plays 16 kHz mono clips in order. Bounded queues skip phrases with a warning when speech falls behind.
 
@@ -71,10 +71,12 @@ Rust captures shared-mode WASAPI audio with CPAL, downmixes to mono and resample
 
 From `desktop`, run `npm run build` before `cargo test --locked --manifest-path src-tauri/Cargo.toml` because Tauri embeds the frontend.
 
+Run `speech\engine\Scripts\python.exe -B test_stream.py` from the same directory to check short pauses, audio buffering and rolling decoder windows without a microphone or model weights.
+
 Optional device tests use `cargo test --manifest-path src-tauri/Cargo.toml TEST_NAME -- --ignored --nocapture`. The `enumerate_endpoints` test reports device counts, `playback_device` sends silence to the default output in both replay and live modes, and `check_hardware` opens both capture streams for two half-second runs.
 
 The `translate_speech` integration test passes a short English speech sample through the native worker protocol with silence on the second channel. Set `RELAY_TEST_PCM` to a raw 16 kHz mono signed 16-bit little-endian PCM file. Optionally point `RELAY_TEST_MODELS` at a different speech directory. The test expects a nonempty transcript, Japanese characters, non-silent translated audio following the caption, and no captions from the silent channel.
 
-The `qwen_replay` integration test uses the same input to check the Qwen path for non-silent speech and a translated result.
+The `qwen_replay` and `qwen_live` integration tests use the same input to check for translated text and non-silent speech. The live test checks that captions precede audio, waits for generation to finish and prints the audio chunk count.
 
 The optional `translated_replay` test uses the same environment variables and an English sentence that fits in four seconds. It sends synthesized Japanese back through the worker to generate English speech, checks the two audio results, and verifies that silent input is rejected. It does not open the microphone or play sound.
