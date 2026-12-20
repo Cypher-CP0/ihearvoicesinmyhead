@@ -1,6 +1,8 @@
 # Relay
 
-Offline English ↔ Japanese voice translation and subtitles for Windows x64. Relay translates both sides of a meeting on screen. It speaks only your microphone’s translation, using your own recent speech to approximate your voice. Expect a delay after each phrase and some differences in pitch, accent and expression.
+English ↔ Japanese voice translation and subtitles for Windows x64. Relay translates both sides of a meeting on screen. It speaks only your microphone’s translation, using your own recent speech to approximate your voice. Expect a delay after each phrase and some differences in pitch, accent and expression.
+
+Relay runs offline by default. The optional **Qwen3 + AWS text** mode sends confirmed transcript text from both channels to your private AWS Lambda function during live sessions. Speech recognition, mic tests and voice synthesis remain local. Get participant consent before enabling it. See the [AWS deployment instructions](desktop/aws/README.md).
 
 ## Use
 
@@ -31,7 +33,7 @@ Install [VB-CABLE for Windows](https://vb-audio.com/Cable/) separately and follo
 4. In the meeting lobby, say a short phrase. Check both Relay’s **Virtual mic** meter and the meeting app’s input meter. The Relay meter confirms audio at the Windows recording endpoint. Only the meeting app knows whether it selected that endpoint. Leave Windows monitoring for the cable off.
 5. Incoming audio stays on your headphones with translated captions. Only translated microphone speech goes to the cable. Stop translation when the call ends. Each launch starts in local preview. If you unplug a device, stop, refresh and check the route again.
 
-Relay processes both audio sources locally. A meeting app using the cable will transmit the translated audio to other participants. Relay saves no recordings, voice profiles or transcripts. Windows loopback includes every app on the chosen output. Use headphones, and remember that muting a meeting app does not mute Relay's separate microphone input.
+Relay processes both audio sources locally. In AWS text mode, transcripts can include other apps playing through the same output. A meeting app using the cable will transmit the translated audio to other participants. Relay saves no recordings, voice profiles or transcripts. Windows loopback includes every app on the chosen output. Use headphones, and remember that muting a meeting app does not mute Relay's separate microphone input.
 
 If captions look wrong, compare the smaller original line with what was spoken. Check the source language and device first. A quiet room helps. Very short sounds may be ignored. During continuous speech, Relay looks for a clause boundary every few seconds. It keeps unfinished words for the next pass. Translations may lag if the target language takes longer to speak or your GPU is busy.
 

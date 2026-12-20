@@ -24,7 +24,6 @@ if __name__ == "__main__" and sys.argv[4:5] == ["qwen"]:
 
 import ctranslate2
 import numpy as np
-import sentencepiece as spm
 from faster_whisper import WhisperModel
 from faster_whisper.vad import get_vad_model, get_speech_timestamps, VadOptions
 
@@ -46,18 +45,10 @@ def meeting_terms(text):
     )
 
 
-class Translator:
-    def __init__(self, folder):
-        self.source = spm.SentencePieceProcessor(model_file=str(folder / "src.spm.model"))
-        self.target = spm.SentencePieceProcessor(model_file=str(folder / "tgt.spm.model"))
-        self.model = ctranslate2.Translator(
-            str(folder), device="cpu", compute_type="int8", intra_threads=4
-        )
-
-    def __call__(self, text):
-        tokens = self.source.encode(text, out_type=str)
-        result = self.model.translate_batch([tokens], beam_size=4, max_decoding_length=192)
-        return self.target.decode(result[0].hypotheses[0]).strip()
+if "Translator" not in globals():
+    import runpy
+    Translator = runpy.run_path(str(Path(__file__).with_name("quickmt.py")))["Translator"]
+    LambdaTranslation = runpy.run_path(str(Path(__file__).with_name("aws_client.py")))["LambdaTranslation"]
 
 
 def load_asr(folder):
@@ -327,8 +318,21 @@ def capture(segments, pending):
         pending.put(None)
 
 
-def main(folder, language, speak=True, model="openvoice"):
-    pipeline = Pipeline(folder)
+def main(folder, language, speak=True, model="openvoice", cloud=False):
+    remote = None
+    if cloud:
+        try:
+            remote = LambdaTranslation.connect()
+            # Initialize both models before opening the microphone.
+            remote("en", "Hello")
+            remote("ja", "こんにちは")
+        except Exception:
+            emit(event="error", message="AWS translation unavailable. Check the SDK, sign-in, region and Lambda deployment.")
+            return
+    pipeline = Pipeline(folder, () if cloud else ("en", "ja"))
+    if cloud:
+        # Keep speculative recognition local until the pause is confirmed.
+        pipeline.translate = {"en": str, "ja": str}
     languages = [language, "ja" if language == "en" else "en"]
     segments = [Segmenter(early=pipeline.asr.model.device == "cuda") for _ in range(2)]
     contexts = [None, None]
@@ -364,6 +368,12 @@ def main(folder, language, speak=True, model="openvoice"):
         if result is None:
             continue
         text, translation, audio, reference_text = result
+        if translation and remote is not None:
+            try:
+                translation = remote(lang, translation)
+            except Exception:
+                emit(event="error", message="AWS translation interrupted. Check your connection or choose local translation.")
+                return
         if translation:
             emit(event="caption", source=source, text=text, translation=translation)
             # Only the wearer's mic can drive outgoing speech or update their voice.
@@ -626,7 +636,7 @@ if __name__ == "__main__":
         if mode == "replay":
             replay(Path(sys.argv[1]), sys.argv[2], model)
         else:
-            main(Path(sys.argv[1]), sys.argv[2], mode != "captions", model)
+            main(Path(sys.argv[1]), sys.argv[2], mode != "captions", model, sys.argv[5:6] == ["aws"])
     except Exception as exc:
         emit(event="error", message=f"Local model error ({type(exc).__name__}). Check the speech files.")
         raise

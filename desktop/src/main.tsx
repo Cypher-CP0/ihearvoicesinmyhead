@@ -274,6 +274,7 @@ function App() {
   const [model, setModel] = useState(
     localStorage.getItem("voiceModel") === "openvoice" ? "openvoice" : "qwen",
   );
+  const cloud = model === "qwenaws";
   const [route, setRoute] = useState("preview");
   const [verified, setVerified] = useState(false);
   const meeting = route === "meeting";
@@ -412,7 +413,7 @@ function App() {
         output,
         japanese,
         mode: target,
-        model: target === "captions" && route === "off" ? "openvoice" : model,
+        model: target === "captions" && route === "off" && !cloud ? "openvoice" : model,
         voice: useCable
           ? { kind: "meeting", device: send!.id, microphone: receive!.id }
           : target !== "captions"
@@ -434,14 +435,14 @@ function App() {
   const guidance = meeting
     ? "Check the cable before joining. The test plays two tones into the virtual mic."
     : route === "preview"
-      ? model === "qwen"
+      ? model !== "openvoice"
         ? "Use headphones. Qwen reads your translation as captions appear."
         : "Use headphones. Your translated voice plays in phrases."
       : route === "off"
         ? "Live captions only. The mic test still plays a voice preview."
         : "Custom output sends translated speech to the selected device only.";
   const hint = !mode
-    ? message || guidance
+    ? cloud ? "Live mode sends both transcripts to AWS Lambda. Get consent first. Mic tests stay local." : message || guidance
     : {
         loading:
           mode === "cable"
@@ -456,7 +457,7 @@ function App() {
         translating:
           "Translating into " +
           targetLanguage +
-          (model === "qwen"
+          (model !== "openvoice"
             ? " and generating speech with Qwen3-TTS…"
             : " and preparing the voice locally…"),
         playing:
@@ -473,7 +474,7 @@ function App() {
                 : "Playing your translation. Incoming captions pause during preview."
             : status.generating
               ? "Generating translated speech with " +
-                (model === "qwen" ? "Qwen3-TTS…" : "OpenVoice…")
+                (model !== "openvoice" ? "Qwen3-TTS…" : "OpenVoice…")
               : route === "off"
                 ? "Listening to both sources. Captions only."
                 : meeting
@@ -507,7 +508,7 @@ function App() {
         Relay
         <span>
           <ShieldCheck size={17} />
-          Local processing
+          {cloud && !testing ? "AWS text · Local audio" : "Local processing"}
         </span>
       </header>
       <div className="mode-row">
@@ -599,7 +600,7 @@ function App() {
                 value={model}
                 onChange={(e) => {
                   setModel(e.target.value);
-                  localStorage.setItem("voiceModel", e.target.value);
+                  if (e.target.value !== "qwenaws") localStorage.setItem("voiceModel", e.target.value);
                   setMessage("");
                   setError("");
                   setResult(null);
@@ -607,6 +608,7 @@ function App() {
               >
                 <option value="qwen">Qwen3-TTS</option>
                 <option value="openvoice">OpenVoice</option>
+                <option value="qwenaws">Qwen3 + AWS text</option>
               </select>
               <CaretDown size={15} />
             </div>

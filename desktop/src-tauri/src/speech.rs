@@ -68,6 +68,7 @@ const STOPPED: &str =
 #[serde(rename_all = "lowercase")]
 pub enum VoiceModel {
     Qwen,
+    QwenAws,
     OpenVoice,
 }
 
@@ -148,6 +149,10 @@ impl Engine {
             "\n",
             include_str!("../../qwen_voice.py"),
             "\n",
+            include_str!("../../quickmt.py"),
+            "\n",
+            include_str!("../../aws_client.py"),
+            "\n",
             include_str!("../../engine.py")
         );
         let mut process = Command::new(folder.join(r"engine\Scripts\python.exe"))
@@ -164,9 +169,16 @@ impl Engine {
                 WorkerMode::Captions => "captions",
             })
             .arg(match model {
-                VoiceModel::Qwen => "qwen",
+                VoiceModel::Qwen | VoiceModel::QwenAws => "qwen",
                 VoiceModel::OpenVoice => "openvoice",
             })
+            .arg(
+                if matches!(model, VoiceModel::QwenAws) && !matches!(mode, WorkerMode::Replay(_)) {
+                    "aws"
+                } else {
+                    "local"
+                },
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
